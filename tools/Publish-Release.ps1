@@ -40,9 +40,19 @@ Copy-Item (Join-Path $root 'Nemesiis.ps1') (Join-Path $out 'Nemesiis.ps1')
 [ordered]@{ version = $Version; bootstrapVersion = $bootVersion; released = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss'); files = @($entries) } |
     ConvertTo-Json -Depth 4 | Set-Content (Join-Path $out 'manifest.json') -Encoding ascii
 
-git tag -a "v$Version" -m "v$Version"
-git push origin main "v$Version"
-gh release create "v$Version" (Get-ChildItem $out).FullName --repo $repo --title "v$Version" --notes $(if ($Notes) { $Notes } else { "v$Version" }) --latest
+function Invoke-Native([scriptblock]$Command, [string]$What) {
+    & $Command
+    if ($LASTEXITCODE -ne 0) { throw "$What failed (exit $LASTEXITCODE)" }
+}
+Invoke-Native { git tag -a "v$Version" -m "v$Version" } 'git tag'
+try {
+    Invoke-Native { git push origin main "v$Version" } 'git push'
+    Invoke-Native { gh release create "v$Version" (Get-ChildItem $out).FullName --repo $repo --title "v$Version" --notes $(if ($Notes) { $Notes } else { "v$Version" }) --latest } 'gh release create'
+} catch {
+    # A tag that never reached a release would block publishing this version again
+    git tag -d "v$Version" | Out-Null
+    throw
+}
 
 # What the servers will see
 $live = Invoke-RestMethod "https://github.com/$repo/releases/latest/download/manifest.json"
