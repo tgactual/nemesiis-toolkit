@@ -181,8 +181,8 @@ For a person on the server, use the interactive toolkit (see the main README): i
 check and the rollback menu. `src/Rotate-IISMachineKey.ps1` also runs on its own from NinjaOne, on each server
 Detect-Nemesiis flagged; it needs no variables and rotates whenever it runs, except:
 
-- BLOCKED when the IIS2Bleed build or a pending reboot says the fix isn't in effect: a key rotated while the hole is
-  open can be read again.
+- BLOCKED when the NemesIIS fix (`System.Web.dll`) or the IIS2Bleed fix (Windows build) is missing, a reboot is
+  pending, or the OS has no NemesIIS fix: a key rotated while a hole is open can be read again.
 - BLOCKED when a membership provider stores passwords encrypted with the machine key (`Force = true` overrides).
 - BLOCKED when a machine key is written into web.config, since other servers may share it: use the toolkit, which
   checks for a web farm (`Force = true` overrides when you know there is none).

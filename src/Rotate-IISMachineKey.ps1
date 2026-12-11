@@ -16,8 +16,9 @@
       - From Nemesiis-Tool.ps1, which dot-sources it with $NemesiisLibrary = $true and uses its functions for the
         guided rotation, the web farm check and the rollback.
 
-    Stops (BLOCKED) when the Windows build or a pending reboot says the IIS2Bleed fix isn't in effect: a key rotated
-    while the hole is open can be read again. Also stops when a membership
+    Stops (BLOCKED) when the NemesIIS fix (System.Web.dll from the .NET Framework update) or the IIS2Bleed fix (Windows
+    build) isn't installed, or a reboot is pending: a key rotated while a hole is open can be read again. Windows
+    versions with no NemesIIS fix (before Server 2016) are blocked too, unless Force = true. Also stops when a membership
     provider stores passwords encrypted with the machine key (passwordFormat="Encrypted"): those can't be read after
     a rotation, unless Force = true. Warns when dataProtectorType is set: sign-ins then don't use these keys.
     Also stops when a machine key is written into web.config and no web farm check was done (the tool does one), since
@@ -49,7 +50,7 @@
     ALREADY_DONE   0     rotated before on this server (Force = true rotates again)
     FAILED         1     a step failed; IIS is started again either way, and the backup is kept
     PARTIAL        1     rotated, but some keys could not be (encrypted section, unreadable file, unknown account)
-    BLOCKED        2     patch not in effect yet, reboot pending, Shared Configuration, encrypted membership passwords,
+    BLOCKED        2     NemesIIS or IIS2Bleed patch missing, no fix for this OS, reboot pending, Shared Configuration, encrypted membership passwords,
                          or a key in web.config (possible web farm) without the tool's farm check
     OUT_OF_SCOPE   0     not Windows Server, no IIS, SharePoint or Exchange
     ERROR          4     could not run
@@ -123,6 +124,35 @@ function Get-PatchGate {
         Reboot  = $reboot
         Text    = "build $build.$ubr (fix $build.$($f.UBR))"
     }
+}
+
+function Get-NemesiisPatch {
+    # Is the NemesIIS fix (a .NET Framework update, separate from the Windows CU) on disk? Same check as Detect-Nemesiis.
+    # Fixed builds from Tenable, not yet confirmed against Microsoft's file list.
+    $fixed = { param([version]$v) if ($v.Major -eq 4 -and $v.Minor -eq 8 -and $v.Build -ge 9000) { [version]'4.8.9366.0' } elseif ($v.Major -eq 4 -and $v.Minor -eq 8) { [version]'4.8.4813.0' } else { [version]'4.7.4152.0' } }
+    $fixed20 = @{ 14393 = 8990; 17763 = 9077; 20348 = 9192; 26100 = 9192 }
+    $build = [int](Get-RegValue 'SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'CurrentBuildNumber')
+    $res = [pscustomobject]@{ Ok = $true; NoFix = $false; Text = @() }
+    # Microsoft lists no fix before Server 2016
+    if ($build -lt 14393) { $res.Ok = $false; $res.NoFix = $true; $res.Text += "no NemesIIS fix exists for build $build"; return $res }
+    $sw = @("$env:windir\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll", "$env:windir\Microsoft.NET\Framework\v4.0.30319\System.Web.dll") |
+          Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($sw -and ([Diagnostics.FileVersionInfo]::GetVersionInfo($sw).FileVersion -match '^(\d+\.\d+\.\d+\.\d+)')) {
+        $v = [version]$Matches[1]; $need = & $fixed $v
+        if ($v -lt $need) { $res.Ok = $false }
+        $res.Text += "System.Web $v (fixed $need)"
+    } else { $res.Text += 'System.Web 4.x not found' }
+    $sw2 = @("$env:windir\Microsoft.NET\Framework64\v2.0.50727\System.Web.dll", "$env:windir\Microsoft.NET\Framework\v2.0.50727\System.Web.dll") |
+           Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($sw2 -and ([Diagnostics.FileVersionInfo]::GetVersionInfo($sw2).FileVersion -match '^2\.0\.50727\.(\d+)')) {
+        $rev = [int]$Matches[1]
+        if ($fixed20.ContainsKey($build)) {
+            if ($rev -lt $fixed20[$build]) { $res.Ok = $false }
+            $res.Text += "System.Web 2.0.50727.$rev (fixed .$($fixed20[$build]))"
+        } else { $res.Text += "System.Web 2.0.50727.$rev (no fixed build known, check by hand)" }
+    }
+    $res.Text = $res.Text -join ', '
+    $res
 }
 
 function Read-Xml {
@@ -591,7 +621,9 @@ function Invoke-Rotation {
     }
 
     $gate   = Get-PatchGate
-    $r.Gate = $gate.Text
+    $nPatch = Get-NemesiisPatch
+    $r.Gate = "NemesIIS: $($nPatch.Text) | IIS2Bleed: $($gate.Text)"
+    $r | Add-Member -NotePropertyName Patch -NotePropertyValue ([pscustomobject]@{ NemesIIS = $nPatch; IIS2Bleed = $gate })
     $r.RotatedAt = "$((Get-ItemProperty -Path 'HKLM:\SOFTWARE\Axon\IISKeyRotate' -Name RotatedAt -ErrorAction SilentlyContinue).RotatedAt)".Trim()
 
     # With Shared Configuration, IIS runs from a copy elsewhere and the local file is stale
@@ -618,6 +650,13 @@ function Invoke-Rotation {
     # A second run would sign everyone out again for nothing, unless there was a new attack since
     if ($r.RotatedAt -and -not $force) {
         $r.Status = 'ALREADY_DONE'; $r.Detail = "rotated $($r.RotatedAt) (server time); Force = true rotates again"; return $r
+    }
+    # A key rotated while either hole is open can be stolen again
+    if ($nPatch.NoFix -and -not $force) {
+        $r.Status = 'BLOCKED'; $r.Detail = "$($nPatch.Text): new keys would not stay secret; isolate or retire the server (Force = true rotates anyway)"; return $r
+    }
+    if (-not $nPatch.Ok -and -not $nPatch.NoFix) {
+        $r.Status = 'BLOCKED'; $r.Detail = "the NemesIIS fix (.NET Framework update) is not installed: $($nPatch.Text); patch and restart first"; return $r
     }
     if ($gate.Covered -and -not $gate.Ok) {
         $r.Status = 'BLOCKED'

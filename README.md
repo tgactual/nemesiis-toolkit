@@ -18,8 +18,10 @@ starts the guided tool. Without internet access it uses the last verified copy o
 
 Menu option 1 runs these steps, stops with an explanation when a check fails, and asks before every change:
 
-1. Checks: administrator, PowerShell 5.1, IIS present, free disk space, pending restart, SharePoint or Exchange.
-2. Machine keys: what would change, and whether the IIS2Bleed patch is in effect. A server rotated before is only
+1. Checks: administrator, PowerShell 5.1, IIS present, free disk space, pending restart, SharePoint or Exchange, and
+   that both fixes are installed: NemesIIS (`System.Web.dll` from the December .NET Framework update) and IIS2Bleed
+   (Windows build). Keys rotated while either hole is open can be stolen again, so it stops there.
+2. Machine keys: what would change. A server rotated before is only
    rotated again if you say so. When a key is written into web.config, a web farm check compares key
    fingerprints with similarly named domain servers and any you name, read-only over the admin share. Servers that
    share the key get the same new key in the same run.
@@ -47,7 +49,8 @@ old keys and hostnames: delete them once the incident is closed.
 ## Guardrails
 
 - It never prints key values. Farm checks compare a 12-character SHA-256 fingerprint.
-- It won't rotate while the patch isn't in effect, on SharePoint or Exchange, with IIS Shared Configuration, or when a
+- It won't rotate while the NemesIIS or IIS2Bleed fix is missing or a restart is pending, on Windows versions with no
+  NemesIIS fix (before Server 2016), on SharePoint or Exchange, with IIS Shared Configuration, or when a
   membership provider stores passwords encrypted with the machine key (those would be lost). Run on its own, it won't
   rotate a key written into web.config (possible web farm) without the tool's farm check or `Force = true`.
 - When some keys can't be rotated (encrypted section, unreadable file, unknown app pool account) it reports PARTIAL

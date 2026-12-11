@@ -6,7 +6,7 @@
 .DESCRIPTION
     Menu:
       1. Rotate the machine keys:
-           checks before anything runs -> what would change -> web farm check -> site check ->
+           checks, including that the NemesIIS and IIS2Bleed fixes are installed -> what would change -> web farm check -> site check ->
            rotation with a verified backup -> site check again -> what is left.
            Stops and explains when something is wrong; asks before every change; offers the rollback when a site
            stops answering after the rotation.
@@ -67,7 +67,17 @@ function Test-Preflight {
     else { Write-Ok 'IIS is not installed: no machine keys to rotate'; $script:noIis = $true }
     if ((Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
         (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')) {
-        Write-Warn 'a restart is pending: updates may be installed but not loaded; rotation waits until after the restart'
+        Write-Stop 'a restart is pending: updates may be installed but not loaded yet; restart, then run this again'; $stop = $true
+    }
+    if (-not $script:noIis) {
+        # The only detection this tool does: rotating before both fixes are in place doesn't hold
+        $np = Get-NemesiisPatch; $ip = Get-PatchGate
+        if ($np.Ok) { Write-Ok "NemesIIS fix installed: $($np.Text)" }
+        elseif ($np.NoFix) { Write-Stop "$($np.Text): isolate or retire this server; new keys would not stay secret"; $stop = $true }
+        else { Write-Stop "NemesIIS fix missing: $($np.Text). Install the December .NET Framework update and restart"; $stop = $true }
+        if (-not $ip.Covered) { Write-Warn "IIS2Bleed: no fixed build known for $($ip.Text); check by hand that the December update is installed" }
+        elseif ($ip.Ok) { Write-Ok "IIS2Bleed fix installed: $($ip.Text)" }
+        elseif (-not $ip.Reboot) { Write-Stop "IIS2Bleed fix missing: $($ip.Text). Install the December Windows update and restart"; $stop = $true }
     }
     if (Get-Service -Name SPTimerV4 -ErrorAction SilentlyContinue) { Write-Warn 'SharePoint server: rotate keys with Update-SPMachineKey, not this tool' }
     if (Get-Service -Name MSExchangeServiceHost, MSExchangeIS -ErrorAction SilentlyContinue) { Write-Warn 'Exchange server: this tool does not rotate Exchange keys' }
