@@ -188,7 +188,7 @@ Detect-Nemesiis flagged; it needs no variables and rotates whenever it runs, exc
 - OUT_OF_SCOPE on SharePoint, Exchange, a client OS or a server without IIS.
 
 Don't run it across the fleet: every run signs users out. It backs up every file and registry value it changes to
-`%ProgramData%\Dizparc\Nemesiis\Backups\<time>-<server>` and verifies the copies before changing anything; roll back
+`%ProgramData%\Dizparc-Nemesiis\Backups\<time>-<server>` and verifies the copies before changing anything; roll back
 with the toolkit's menu option 2. On its own it doesn't change farm peers: for `ROTATE MANUAL` servers use the toolkit.
 After DONE or FAILED it writes the outcome to `nemesiisKeyRotation`. Optional variables: `Apply = false` (dry run),
 `KeyMode` (Replace or Remove), `Force`, `BackupRoot`.

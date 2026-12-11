@@ -603,7 +603,7 @@ try {
     $ipRx = ($iocIPs | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $sbParts = @($sbEv | ForEach-Object { $dt = Get-EventData $_; New-Object PSObject -Property @{ Id = "$($dt['ScriptBlockId'])"; Path = "$($dt['Path'])"; Text = "$($dt['ScriptBlockText'])"; Time = $_.TimeCreated } })
     $ownIds = @{}
-    $sbParts | Where-Object { $_.Text -match 'Detect-Nemesiis|Investigate-NemesiisHost|Rotate-IISMachineKey|Nemesiis-Tool|nemesiisDetails' -or $_.Path -match '(?i)NinjaRMMAgent|\\Dizparc\\Nemesiis\\' } | ForEach-Object { $ownIds[$_.Id] = 1 }
+    $sbParts | Where-Object { $_.Text -match 'Detect-Nemesiis|Investigate-NemesiisHost|Rotate-IISMachineKey|Nemesiis-Tool|nemesiisDetails' -or $_.Path -match '(?i)NinjaRMMAgent|\\Dizparc-Nemesiis\\' } | ForEach-Object { $ownIds[$_.Id] = 1 }
     foreach ($sb in ($sbParts | Where-Object { -not $ownIds.ContainsKey($_.Id) })) {
         if ($sb.Text -match $ipRx -or $sb.Text -match $iocDomains -or $sb.Text -match 'EdgeComponentStaging|Invoke-ConPtyShell|AutoGenKeys|\[char\]47') {
             $first = (($sb.Text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' ') -replace '\s+', ' '

@@ -34,26 +34,30 @@ rotation marker. The files as they were just before the rollback are saved first
 
 | What | Where |
 |---|---|
-| Toolkit files | `%ProgramData%\Dizparc\Nemesiis\app\<version>` |
-| Backups (they hold the old keys) | `%ProgramData%\Dizparc\Nemesiis\Backups\<time>-<server>` |
-| Scan, investigation and session logs | `C:\IR\Nemesiis-<server>-<time>` |
+| Toolkit files | `%ProgramData%\Dizparc-Nemesiis\app\<version>` |
+| Backups (they hold the old keys) | `%ProgramData%\Dizparc-Nemesiis\Backups\<time>-<server>` |
+| Scan, investigation and session logs | `%ProgramData%\Dizparc-Nemesiis\Logs\<server>-<time>` |
 | Last result | `HKLM\SOFTWARE\Dizparc\Nemesiis` |
 
-Every folder above is Administrators and SYSTEM only. The backup and log folders hold old keys and hostnames: delete
-them once the incident is closed.
+Every folder above is Administrators and SYSTEM only. The toolkit refuses to use one that already exists with other
+permissions, or that is a link, and says so: check who made it, remove it, run again. The backup and log folders hold
+old keys and hostnames: delete them once the incident is closed.
 
 ## Guardrails
 
 - It never prints key values. Farm checks compare a 12-character SHA-256 fingerprint.
-- It won't rotate while the patch isn't in effect, on SharePoint or Exchange, or when a membership provider stores
-  passwords encrypted with the machine key (those would be lost).
+- It won't rotate while the patch isn't in effect, on SharePoint or Exchange, with IIS Shared Configuration, or when a
+  membership provider stores passwords encrypted with the machine key (those would be lost). Run on its own, it won't
+  rotate a `ROTATE MANUAL` server (possible web farm) without the tool's farm check or `Force = true`.
+- When some keys can't be rotated (encrypted section, unreadable file, unknown app pool account) it reports PARTIAL
+  and doesn't mark the server as done.
 - It warns when `dataProtectorType` is set (sign-ins then use other keys), keeps `,IsolateApps` suffixes, follows
   `configSource`, includes `machine.config`, and leaves ASP.NET Core Data Protection keys alone.
 - It only trusts backups whose folder and manifest belong to Administrators or SYSTEM.
 - The detector skips this toolkit's own scripts in the PowerShell log, so running it doesn't flag the server as
   attacked.
 - Antivirus may flag the scripts, since they contain the attack strings they search for. Exclude
-  `%ProgramData%\Dizparc\Nemesiis`. The bootstrap reports a removed file by name.
+  `%ProgramData%\Dizparc-Nemesiis`. The bootstrap reports a removed file by name.
 
 Rotating keys is not remediation. After attacker code ran, backdoors stay until the server is cleaned or rebuilt.
 

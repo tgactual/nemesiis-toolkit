@@ -24,7 +24,7 @@
     Detect-Nemesiis says DONE, unless Force = true. Out of scope: client Windows, no IIS, SharePoint, Exchange.
 
     What it does:
-      1. Backs up every web.config it will change to %ProgramData%\Dizparc\Nemesiis\Backups\<time>-<server>
+      1. Backs up every web.config it will change to %ProgramData%\Dizparc-Nemesiis\Backups\<time>-<server>
          (Administrators and SYSTEM only) and checks each copy against the original's SHA-256 before changing
          anything. manifest.json in that folder records every file, hash and registry value for the rollback.
       2. Keys written into web.config: KeyMode = Replace (default) writes new random keys, and files that shared a
@@ -45,7 +45,9 @@
     DONE           0     keys rotated on this run
     ALREADY_DONE   0     Detect-Nemesiis says DONE (Force = true rotates again)
     FAILED         1     a step failed; IIS is started again either way, and the backup is kept
-    BLOCKED        2     patch not in effect yet, or a reboot is pending
+    PARTIAL        1     rotated, but some keys could not be (encrypted section, unreadable file, unknown account)
+    BLOCKED        2     patch not in effect yet, reboot pending, Shared Configuration, encrypted membership passwords,
+                         or ROTATE MANUAL (possible web farm) without the tool's farm check
     OUT_OF_SCOPE   0     not Windows Server, no IIS, SharePoint or Exchange
     ERROR          4     could not run
     REPORT_ONLY    0     Apply = false: shows what would change
@@ -54,7 +56,7 @@
       Apply      = true|false      false: report only. Not set: a console asks, unattended rotates
       KeyMode    = Replace|Remove  keys written into web.config (default Replace)
       Force      = true            rotate again although Detect-Nemesiis says DONE, or despite encrypted membership passwords
-      BackupRoot = <folder>        where backups go (default %ProgramData%\Dizparc\Nemesiis\Backups)
+      BackupRoot = <folder>        where backups go (default %ProgramData%\Dizparc-Nemesiis\Backups)
 
 .NOTES
     Dizparc version 2.0, 2026-12-11. Windows PowerShell 5.1 or later, as administrator or SYSTEM.
@@ -63,7 +65,9 @@
 $rotateVersion = '2.0'
 # Detect-Nemesiis keeps its result here; the NinjaOne field nemesiisKeyRotation is a copy of the same value
 $stateKey   = 'HKLM:\SOFTWARE\Dizparc\Nemesiis'
-$backupRoot = if ($env:BackupRoot) { $env:BackupRoot } else { Join-Path $env:ProgramData 'Dizparc\Nemesiis\Backups' }
+# Own root, so it never meets folders other tools made under ProgramData
+$toolkitRoot = Join-Path $env:ProgramData 'Dizparc-Nemesiis'
+$backupRoot  = if ($env:BackupRoot) { $env:BackupRoot } else { Join-Path $toolkitRoot 'Backups' }
 $sysDir     = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { "$env:windir\Sysnative" } else { "$env:windir\System32" }
 $trustedOwners = 'S-1-5-32-544', 'S-1-5-18'   # Administrators, SYSTEM
 
@@ -137,12 +141,14 @@ function Get-ConfigFile {
     # web.config of every IIS site, application and virtual directory, plus the machine-wide web.config files.
     # With -ComputerName, the paths of that server's files over its admin shares.
     param([xml]$Ahc, [string]$ComputerName)
-    $files = New-Object System.Collections.Generic.List[string]
+    # Paths are case-insensitive on Windows: two vdirs on the same folder are one file, not two to rotate
+    $files = New-Object 'System.Collections.Generic.List[string]'
+    $seen  = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($vd in $Ahc.SelectNodes('//sites/site/application/virtualDirectory')) {
         $pp = $vd.GetAttribute('physicalPath')
         if (-not $pp) { continue }
         $wc = ConvertTo-RemotePath (Join-Path ([Environment]::ExpandEnvironmentVariables($pp)) 'web.config') $ComputerName
-        if (-not $files.Contains($wc)) { $files.Add($wc) }
+        if ($seen.Add($wc)) { $files.Add($wc) }
     }
     $fw = if ($ComputerName) { ConvertTo-RemotePath 'C:\Windows\Microsoft.NET' $ComputerName } else { "$env:windir\Microsoft.NET" }
     # machineKey is allowed down to the application root; machine.config and the root web.config cover every site
@@ -150,7 +156,7 @@ function Get-ConfigFile {
                    "$fw\Framework64\v4.0.30319\Config\machine.config", "$fw\Framework\v4.0.30319\Config\machine.config",
                    "$fw\Framework64\v2.0.50727\CONFIG\web.config", "$fw\Framework\v2.0.50727\CONFIG\web.config",
                    "$fw\Framework64\v2.0.50727\CONFIG\machine.config", "$fw\Framework\v2.0.50727\CONFIG\machine.config") {
-        if (-not $files.Contains($f)) { $files.Add($f) }
+        if ($seen.Add($f)) { $files.Add($f) }
     }
     $found = @($files | Where-Object { Test-Path -LiteralPath $_ })
     # <machineKey configSource="x.config"/> keeps the keys in that file, relative to the config file
@@ -269,8 +275,13 @@ function Mount-ProfileHive {
     $hive = Join-Path ([Environment]::ExpandEnvironmentVariables($prof)) 'NTUSER.DAT'
     if (-not (Test-Path -LiteralPath $hive)) { return $null }
     $name = 'IISKeyRotate_' + ($Sid -replace '-', '_')
+    # A mount left by an earlier run that stopped halfway would make the load fail
+    $hku = [Microsoft.Win32.RegistryKey]::OpenBaseKey('Users', 'Registry64')
+    $old = $hku.OpenSubKey($name)
+    if ($old) { $old.Close(); Dismount-ProfileHive $name }
     & "$sysDir\reg.exe" load "HKU\$name" $hive 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { $name } else { $null }
+    if ($LASTEXITCODE -ne 0) { throw "could not load the profile of $Sid (reg load exit $LASTEXITCODE); its stored key was not handled" }
+    $name
 }
 
 function Dismount-ProfileHive {
@@ -281,6 +292,8 @@ function Dismount-ProfileHive {
         if ($LASTEXITCODE -eq 0) { return }
         Start-Sleep -Seconds 2
     }
+    # Left loaded, the app pool can't load its own profile and its sites answer 503
+    throw "the profile hive HKU\$Name is still loaded; run: reg unload HKU\$Name"
 }
 
 function Invoke-AutoGenValue {
@@ -379,18 +392,57 @@ function New-HexKey {
     -join ($b | ForEach-Object { $_.ToString('X2') })
 }
 
-function Set-SecureFolder {
-    # Administrators and SYSTEM only, owned by Administrators: backups hold old keys and are trusted on rollback
-    param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
-    & "$sysDir\icacls.exe" $Path /setowner '*S-1-5-32-544' /T /C /Q 2>&1 | Out-Null
-    & "$sysDir\icacls.exe" $Path /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /T /C /Q 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "could not restrict access to $Path (icacls exit $LASTEXITCODE)" }
-}
-
 function Test-TrustedOwner {
     param([string]$Path)
     try { (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -in $trustedOwners } catch { $false }
+}
+
+function Test-SecureFolder {
+    # Owned by Administrators or SYSTEM, only they have access, nothing inherited, and not a link to somewhere else
+    param([string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        $acl = Get-Acl -LiteralPath $Path
+        if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -notin $trustedOwners) { return $false }
+        if (-not $acl.AreAccessRulesProtected) { return $false }
+        foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trustedOwners) { return $false }
+        }
+        $true
+    } catch { $false }
+}
+
+function Set-SecureFolder {
+    # Creates a folder for Administrators and SYSTEM only. An existing folder is used only if Test-SecureFolder passes,
+    # and its permissions are never changed: one that someone else made first could be a link into the system or
+    # hold their files. -New refuses an existing folder.
+    param([string]$Path, [switch]$New)
+    if (Test-Path -LiteralPath $Path) {
+        if ($New) { throw "$Path already exists; not reusing it" }
+        if (-not (Test-SecureFolder $Path)) { throw "$Path exists but is not limited to Administrators and SYSTEM, or is a link. Check who made it, remove it, and run this again." }
+        return
+    }
+    $dir = New-Item -ItemType Directory -Path $Path -ErrorAction Stop
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in $trustedOwners) {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+            (New-Object System.Security.Principal.SecurityIdentifier $sid), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+    $dir.SetAccessControl($acl)
+    if (-not (Test-SecureFolder $Path)) { throw "could not limit $Path to Administrators and SYSTEM" }
+}
+
+function Initialize-ToolkitFolder {
+    # Secures every level from %ProgramData%\Dizparc-Nemesiis down to $Path, so nothing below can be planted
+    param([string]$Path)
+    $levels = @()
+    $p = $Path
+    while ($p -and $p.Length -ge $toolkitRoot.Length -and $p.StartsWith($toolkitRoot, [StringComparison]::OrdinalIgnoreCase)) { $levels = @($p) + $levels; $p = Split-Path $p }
+    if (-not $levels.Count) { $levels = @($Path) }   # a BackupRoot outside the toolkit root: only that folder
+    foreach ($l in $levels) { Set-SecureFolder $l }
 }
 
 function Save-Manifest {
@@ -411,6 +463,8 @@ function Stop-Iis {
 function Start-Iis {
     # Starts every IIS service that was running before, even if iisreset /stop failed halfway; returns a problem or $null
     param([string[]]$WereRunning)
+    # IIS that was stopped on purpose (a passive node) stays stopped
+    if (-not @($WereRunning).Count) { return }
     & "$sysDir\iisreset.exe" /start 2>&1 | Out-Null
     $startExit = $LASTEXITCODE
     $down = @()
@@ -511,7 +565,8 @@ function Find-KeyPeer {
 # ---------------- rotation ----------------
 function Invoke-Rotation {
     # -Peers: files on other servers (from Find-KeyPeer) that get the same new keys in the same run
-    param([switch]$Apply, $Peers = @())
+    # -FarmChecked: the tool has checked for farm peers, so ROTATE MANUAL may go ahead
+    param([switch]$Apply, $Peers = @(), [switch]$FarmChecked)
     $ErrorActionPreference = 'Stop'
     $force   = Test-Truthy $env:Force
     $keyMode = if ($env:KeyMode -match '^\s*remove\s*$') { 'Remove' } else { 'Replace' }
@@ -539,6 +594,14 @@ function Invoke-Rotation {
     if (-not $advice -and (Get-Command Ninja-Property-Get -ErrorAction SilentlyContinue)) { $advice = "$(Ninja-Property-Get nemesiisKeyRotation)".Trim() }
     $r.Advice = $advice
 
+    # With Shared Configuration, IIS runs from a copy elsewhere and the local file is stale
+    try {
+        [xml]$redir = Get-Content -LiteralPath "$sysDir\inetsrv\config\redirection.config" -Raw -ErrorAction Stop
+        $cr = $redir.SelectSingleNode('//configurationRedirection')
+        if ($cr -and $cr.GetAttribute('enabled') -eq 'true') {
+            $r.Status = 'BLOCKED'; $r.Detail = "IIS Shared Configuration from $($cr.GetAttribute('path')): rotate by hand, on the shared configuration and on every server using it"; return $r
+        }
+    } catch { }
     [xml]$ahc      = Get-Content -LiteralPath "$sysDir\inetsrv\config\applicationHost.config" -Raw
     $r.Items       = @(Get-KeyInventory -Files @(Get-ConfigFile $ahc))
     $r.Pools       = @(Get-AppPoolAccount $ahc)
@@ -548,7 +611,7 @@ function Invoke-Rotation {
         try   { $p.KeysFound = Invoke-AutoGenKey -Sid $p.Sid }
         catch { $p.KeysFound = 'could not read' }
     }
-    $explicitFiles = @($r.Items | Where-Object { $_.Kind -eq 'explicit' } | Select-Object -ExpandProperty File -Unique)
+    $explicitFiles = @($r.Items | Where-Object { $_.Kind -eq 'explicit' } | ForEach-Object { $_.File } | Sort-Object -Unique)
     $peerFiles     = @($Peers | ForEach-Object { $_.File } | Sort-Object -Unique)
     $r.PeerFiles   = $peerFiles
 
@@ -568,6 +631,9 @@ function Invoke-Rotation {
     if ($stored.Count -and -not $force) {
         $r.Status = 'BLOCKED'; $r.Detail = "$($stored[0].Detail) ($($stored[0].File)); decrypt and re-encrypt with the new key first, or Force = true"; return $r
     }
+    if ($explicitFiles.Count -and -not $peerFiles.Count -and -not $FarmChecked -and -not $force -and $advice -match 'MANUAL') {
+        $r.Status = 'BLOCKED'; $r.Detail = 'machine key written into web.config, and other servers may share it: use Nemesiis-Tool.ps1 (it checks for a web farm), or Force = true if none does'; return $r
+    }
     if ($peerFiles.Count -and $keyMode -eq 'Remove') {
         $r.Status = 'BLOCKED'; $r.Detail = 'KeyMode = Remove would give each server its own key and break the web farm; use Replace'; return $r
     }
@@ -579,9 +645,10 @@ function Invoke-Rotation {
     }
 
     # ---- 1. backup, verified before anything changes ----
-    Set-SecureFolder $backupRoot
-    $r.Backup = Join-Path $backupRoot ((Get-Date -Format 'yyyyMMdd-HHmmss') + "-$env:COMPUTERNAME")
-    Set-SecureFolder $r.Backup
+    Initialize-ToolkitFolder $backupRoot
+    # Time first, so names sort by age; the random part keeps two runs in the same second apart
+    $r.Backup = Join-Path $backupRoot ((Get-Date -Format 'yyyyMMdd-HHmmss') + "-$env:COMPUTERNAME-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    Set-SecureFolder $r.Backup -New
     $manifest = [ordered]@{
         Tool = "Rotate-IISMachineKey $rotateVersion"; Host = $env:COMPUTERNAME; Started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
         KeyMode = $keyMode; Status = 'backing up'; Files = @(); AutoGen = @()
@@ -602,8 +669,10 @@ function Invoke-Rotation {
     Set-StateValue 'LastBackup' $r.Backup
 
     $newKeys     = @{}   # old key pair -> new pair, so files that shared a key keep sharing one, on every server
+    $written     = New-Object 'System.Collections.Generic.HashSet[string]'
     $stopTried   = $false
     $problem     = $null
+    $partial     = @()
     $iisServices = Get-IisRunning
     try {
         # ---- 2. keys written into web.config, here and on the farm peers ----
@@ -623,11 +692,13 @@ function Invoke-Rotation {
                     if ($dSet) { $mk.SetAttribute('decryptionKey', 'AutoGenerate,IsolateApps') }
                 } else {
                     $tag = "$v|$d"
+                    if ($written.Contains(($v -replace ',.*$', ''))) { continue }
                     # A peer file gets only keys this server also had: anything else there is that server's own business
                     if (-not $newKeys.ContainsKey($tag)) {
                         if ($peerFiles -contains $f) { continue }
                         $dBytes = switch -Regex ($mk.GetAttribute('decryption')) { '^\s*3DES\s*$' { 24 } '^\s*DES\s*$' { 8 } default { 32 } }
                         $newKeys[$tag] = @{ V = New-HexKey 64; D = New-HexKey $dBytes }
+                        $null = $written.Add($newKeys[$tag].V)
                     }
                     # A ",IsolateApps" or ",IsolateByAppId" after the key changes how ASP.NET derives it, so it stays
                     if ($vSet) { $mk.SetAttribute('validationKey', $newKeys[$tag].V + ($v -replace '^[^,]*', '')) }
@@ -649,7 +720,7 @@ function Invoke-Rotation {
         Save-Manifest $r.Backup $manifest
         $manifest.Status = 'clearing auto-generated keys'; Save-Manifest $r.Backup $manifest
         foreach ($pool in $r.Pools) {
-            if (-not $pool.Sid) { $pool.Cleared = 'account not found'; $problem = 'one or more app pool accounts could not be resolved'; continue }
+            if (-not $pool.Sid) { $pool.Cleared = 'account not found, skipped'; $partial += "app pool $($pool.Pool): account not found"; continue }
             try   { $null = Invoke-AutoGenKey -Sid $pool.Sid -Mode Delete; $pool.Cleared = 'yes' }
             catch { $pool.Cleared = "FAILED: $($_.Exception.Message)"; $problem = 'could not clear every auto-generated key' }
         }
@@ -665,11 +736,14 @@ function Invoke-Rotation {
         $manifest.Status   = if ($problem) { "FAILED: $problem" } else { 'DONE' }
         $manifest.Finished = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
         Save-Manifest $r.Backup $manifest
-        Set-SecureFolder $r.Backup
     }
 
+    # Files it could not rotate keep their old key: no marker, so the scan keeps saying ROTATE
+    foreach ($it in @($r.Items | Where-Object { $_.Kind -in 'encrypted', 'unreadable' })) { $partial += "$($it.File): $($it.Detail)" }
     if ($problem) {
         $r.Status = 'FAILED'; $r.Detail = "$problem; backup in $($r.Backup)"
+    } elseif ($partial.Count) {
+        $r.Status = 'PARTIAL'; $r.Detail = "rotated, but not everything: $($partial -join '; ')"
     } else {
         Set-RotationMarker (Get-Date -Format 'yyyy-MM-dd HH:mm') $keyMode
         $r.Status = 'DONE'
@@ -680,15 +754,15 @@ function Invoke-Rotation {
 
 # ---------------- rollback ----------------
 function Get-RotationBackup {
-    # Backups of this server, newest first. Trusted only when the folder and manifest belong to Administrators or
-    # SYSTEM: anyone else could have planted a manifest that "restores" their own file somewhere.
+    # Backups of this server, newest first. Trusted only in admin-only folders with a manifest owned by Administrators
+    # or SYSTEM: anyone else could have planted a manifest that "restores" their own file somewhere.
     if (-not (Test-Path -LiteralPath $backupRoot)) { return }
     foreach ($d in @(Get-ChildItem -LiteralPath $backupRoot -Directory | Sort-Object Name -Descending)) {
         $mf = Join-Path $d.FullName 'manifest.json'
         if (-not (Test-Path -LiteralPath $mf)) { continue }
         $m = $null
         try { $m = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json } catch { }
-        [pscustomobject]@{ Folder = $d.FullName; Name = $d.Name; Manifest = $m; Trusted = (Test-TrustedOwner $d.FullName) -and (Test-TrustedOwner $mf) }
+        [pscustomobject]@{ Folder = $d.FullName; Name = $d.Name; Manifest = $m; Trusted = (Test-SecureFolder $backupRoot) -and (Test-SecureFolder $d.FullName) -and (Test-TrustedOwner $mf) }
     }
 }
 
@@ -702,11 +776,17 @@ function Test-RotationBackup {
     if ($m.Host -ne $env:COMPUTERNAME) { $t.Problems += "this backup was made on $($m.Host), not on $env:COMPUTERNAME" }
     if ($m.Status -ne 'DONE') { $t.Warnings += "the rotation did not finish ($($m.Status)); the rollback restores what was backed up" }
     if ($m.Restored) { $t.Warnings += "this backup was already restored $($m.Restored) UTC" }
+    $newer = @(Get-RotationBackup | Where-Object { $_.Name -gt $Backup.Name -and $_.Manifest -and -not $_.Manifest.Restored })
+    if ($newer.Count) { $t.Warnings += "a newer rotation ($($newer[-1].Name)) has not been rolled back: roll that one back first, or this brings back older auto-generated keys" }
     foreach ($e in @($m.Files)) {
         $copy  = Join-Path $Backup.Folder $e.Backup
         $state = if (-not (Test-Path -LiteralPath $copy)) { $t.Problems += "backup copy of $($e.Path) is missing"; 'backup missing' }
                  elseif ((Get-FileSha256 $copy) -ne $e.HashBefore) { $t.Problems += "backup copy of $($e.Path) was changed after the backup"; 'backup changed' }
-                 elseif (-not (Test-Path -LiteralPath $e.Path)) { $t.Problems += "$($e.Path) cannot be reached"; 'unreachable' }
+                 elseif (-not (Test-Path -LiteralPath $e.Path)) {
+                     # An offline farm peer must not stop this server's own rollback
+                     if ($e.Peer) { $t.Warnings += "$($e.Path) cannot be reached: it is skipped; restore it by hand from $copy"; 'unreachable, skipped' }
+                     else { $t.Problems += "$($e.Path) cannot be reached"; 'unreachable' }
+                 }
                  else {
                      $now = Get-FileSha256 $e.Path
                      if ($now -eq $e.HashBefore) { 'already as before the rotation' }
@@ -729,14 +809,15 @@ function Invoke-RotationRollback {
     if ($check.Problems.Count) { $res.Status = 'BLOCKED'; $res.Detail = $check.Problems -join '; '; return $res }
 
     $res.Saved = Join-Path $Backup.Folder ('before-rollback-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    New-Item -ItemType Directory -Path $res.Saved -Force | Out-Null
-    foreach ($e in @($m.Files)) { Copy-Item -LiteralPath $e.Path -Destination (Join-Path $res.Saved $e.Backup) -Force }
+    New-Item -ItemType Directory -Path $res.Saved -ErrorAction Stop | Out-Null
+    $files = @($m.Files | Where-Object { -not $_.Peer -or (Test-Path -LiteralPath $_.Path) })
+    foreach ($e in $files) { Copy-Item -LiteralPath $e.Path -Destination (Join-Path $res.Saved $e.Backup) -Force }
 
     $iisServices = Get-IisRunning
     $stopTried = $false
     $problem = $null
     try {
-        foreach ($e in @($m.Files)) {
+        foreach ($e in $files) {
             Copy-Item -LiteralPath (Join-Path $Backup.Folder $e.Backup) -Destination $e.Path -Force
             if ((Get-FileSha256 $e.Path) -ne $e.HashBefore) { throw "$($e.Path) does not match the backup after restoring it" }
         }
@@ -754,12 +835,11 @@ function Invoke-RotationRollback {
     $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
     $m | Add-Member -NotePropertyName Restored -NotePropertyValue $(if ($problem) { "FAILED $now" } else { $now }) -Force
     Save-Manifest $Backup.Folder $m
-    Set-SecureFolder $Backup.Folder
 
     if ($problem) { $res.Status = 'FAILED'; $res.Detail = $problem; return $res }
     Set-StateValue 'nemesiisKeyRotation' "ROTATE - rolled back $($now.Substring(0, 16))Z: the old keys are back and may have leaked; rotate again once fixed"
     $res.Status = 'RESTORED'
-    $res.Detail = "$(@($m.Files).Count) file(s) and $(@($m.AutoGen).Count) auto-generated key(s) restored; the files as they were before the rollback are in $($res.Saved)"
+    $res.Detail = "$($files.Count) of $(@($m.Files).Count) file(s) and $(@($m.AutoGen).Count) auto-generated key(s) restored; the files as they were before the rollback are in $($res.Saved)"
     $res
 }
 
@@ -802,7 +882,7 @@ function Show-Result {
 
 # Nemesiis-Tool.ps1 sets $NemesiisLibrary before dot-sourcing this file, to use the functions above without the run below
 if (-not $NemesiisLibrary) {
-    $exitCodes = @{ DONE = 0; ALREADY_DONE = 0; FAILED = 1; BLOCKED = 2; OUT_OF_SCOPE = 0; ERROR = 4; REPORT_ONLY = 0 }
+    $exitCodes = @{ DONE = 0; ALREADY_DONE = 0; FAILED = 1; PARTIAL = 1; BLOCKED = 2; OUT_OF_SCOPE = 0; ERROR = 4; REPORT_ONLY = 0 }
     # Unattended runs rotate; a console without Apply set reports first and asks
     $ask   = [string]::IsNullOrWhiteSpace($env:Apply) -and (Test-Interactive)
     $apply = if ([string]::IsNullOrWhiteSpace($env:Apply)) { -not $ask } else { Test-Truthy $env:Apply }
@@ -821,10 +901,10 @@ if (-not $NemesiisLibrary) {
     }
 
     # Same field as Detect-Nemesiis writes; it recomputes the advice from the rotation marker on its next run
-    if ($res -and $res.Status -in 'DONE', 'FAILED') {
+    if ($res -and $res.Status -in 'DONE', 'FAILED', 'PARTIAL') {
         $now   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
         $field = if ($res.Status -eq 'DONE') { "DONE ${now}Z (rotated, key mode $($res.KeyMode)) - now change the web.config passwords and secrets at their source" }
-                 else { "ROTATE - last attempt FAILED ${now}Z: $($res.Detail)" }
+                 else { "ROTATE - last attempt $($res.Status) ${now}Z: $($res.Detail)" }
         if ($field.Length -gt 150) { $field = $field.Substring(0, 147) + '...' }
         Set-StateValue 'nemesiisKeyRotation' $field
     }

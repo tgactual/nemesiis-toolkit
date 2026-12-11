@@ -11,12 +11,13 @@
            stops answering after the rotation.
       2. Roll back a machine key rotation from one of this server's backups.
       3. List the backups.
-    Output goes to C:\IR\Nemesiis-<server>-<time> and backups to %ProgramData%\Dizparc\Nemesiis\Backups, both
-    Administrators and SYSTEM only.
+    Logs go to %ProgramData%\Dizparc-Nemesiis\Logs\<server>-<time> and backups to %ProgramData%\Dizparc-Nemesiis\Backups,
+    both Administrators and SYSTEM only.
 #>
 $ErrorActionPreference = 'Stop'
 $toolDir = $PSScriptRoot
-$toolkitVersion = try { (Get-Content -LiteralPath (Join-Path $toolDir 'manifest.json') -Raw | ConvertFrom-Json).version } catch { 'dev' }
+$toolManifest = try { Get-Content -LiteralPath (Join-Path $toolDir 'manifest.json') -Raw | ConvertFrom-Json } catch { $null }
+$toolkitVersion = if ($toolManifest) { $toolManifest.version } else { 'dev' }
 
 # ---------------- console helpers ----------------
 function Write-Title([string]$Text) { Write-Host ''; Write-Host "==== $Text ====" -ForegroundColor Cyan }
@@ -36,6 +37,17 @@ function Read-Typed([string]$Question, [string]$Word) {
     # A typed word for the steps that change things, so a stray Enter can't confirm them
     $a = Read-Host "$Question Type $Word to go ahead, anything else stops"
     $a.Trim() -ceq $Word
+}
+
+function Assert-ToolFile([string]$Name) {
+    # Checked again right before use, against the manifest the bootstrap verified at download
+    $p = Join-Path $toolDir $Name
+    if (-not $toolManifest) { return $p }
+    $e = @($toolManifest.files | Where-Object { $_.name -eq $Name })[0]
+    if (-not $e -or -not (Test-Path -LiteralPath $p) -or (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $e.sha256.ToUpper()) {
+        throw "$Name is missing or was changed since it was downloaded; run Nemesiis.ps1 again (antivirus may have removed it)"
+    }
+    $p
 }
 
 # ---------------- checks ----------------
@@ -112,7 +124,9 @@ function Show-SiteHealth($Rows) {
     if (-not @($Rows).Count) { Write-Info 'no HTTP sites to check'; return }
     foreach ($r in $Rows) {
         $line = "$($r.Site): $(if ($r.PSObject.Properties['After']) { "$($r.Before) -> $($r.After)" } else { $r.Code })"
-        if ($r.PSObject.Properties['Broken'] -and $r.Broken) { Write-Warn "$line  STOPPED ANSWERING" } else { Write-Info $line }
+        if ($r.PSObject.Properties['Broken'] -and $r.Broken) { Write-Warn "$line  STOPPED ANSWERING" }
+        elseif (($r.PSObject.Properties['Before'] -and $r.Before -eq 'no answer') -or ($r.PSObject.Properties['Code'] -and $r.Code -eq 'no answer')) { Write-Info "$line  (not checked: no local answer, e.g. HTTPS that needs the site name)" }
+        else { Write-Info $line }
     }
 }
 
@@ -126,7 +140,7 @@ function Invoke-CheckAndFix {
     Write-Title 'Step 2 of 6: scan (read-only, usually 1-5 minutes)'
     $started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
     foreach ($v in 'Apply', 'Force', 'KeyMode', 'daysBack', 'BackupRoot') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-    & (Join-Path $toolDir 'Detect-Nemesiis.ps1') *>&1 | Tee-Object -FilePath (Join-Path $logDir 'scan.txt') | Out-Host
+    & (Assert-ToolFile 'Detect-Nemesiis.ps1') *>&1 | Tee-Object -FilePath (Join-Path $logDir 'scan.txt') | Out-Host
     $state   = Get-ItemProperty -Path $stateKey -ErrorAction SilentlyContinue
     $status  = "$($state.nemesiisStatus)"
     $advice  = "$($state.nemesiisKeyRotation)"
@@ -151,7 +165,7 @@ function Invoke-CheckAndFix {
     Write-Title 'Step 3 of 6: investigation (read-only)'
     if ($status -match 'COMPROMISED|ATTACK|IIS2BLEED') {
         if (Read-YesNo 'Decode what the attacker sent and check what could have leaked (1-10 minutes)?' $true) {
-            & (Join-Path $toolDir 'Investigate-NemesiisHost.ps1') *>&1 | Tee-Object -FilePath (Join-Path $logDir 'investigation.txt') | Out-Host
+            & (Assert-ToolFile 'Investigate-NemesiisHost.ps1') *>&1 | Tee-Object -FilePath (Join-Path $logDir 'investigation.txt') | Out-Host
             Write-Info "Saved in $logDir\investigation.txt"
         } else { Write-Info 'Skipped.' }
     } else { Write-Info 'Not needed: no exploit attempts seen.' }
@@ -185,7 +199,10 @@ function Invoke-CheckAndFix {
         $cands = @(Get-PeerCandidate)
         if ($cands.Count) { Write-Info "Servers in the domain with a similar name: $($cands -join ', ')" }
         $extra = Read-Host 'Other servers that may run the same sites (names separated by commas; Enter for none)'
-        $hosts = @($cands) + @($extra -split '[,; ]+' | Where-Object { $_ }) | Sort-Object -Unique
+        # This server under another name would show its own files as a "peer"
+        $self = @($env:COMPUTERNAME, 'localhost', '.', '127.0.0.1', "$env:COMPUTERNAME.$env:USERDNSDOMAIN")
+        try { $self += [Net.Dns]::GetHostEntry($env:COMPUTERNAME).HostName } catch { }
+        $hosts = @(@($cands) + @($extra -split '[,; ]+' | Where-Object { $_ }) | Where-Object { $self -notcontains $_ } | Sort-Object -Unique)
         $peerRows = @()
         if ($hosts.Count -and (Read-YesNo "Compare key fingerprints with $($hosts.Count) server(s) over the admin share (read-only)?" $true)) {
             $peerRows = @(Find-KeyPeer -ComputerName $hosts -LocalFiles $explicit)
@@ -205,7 +222,8 @@ function Invoke-CheckAndFix {
             Write-Warn 'A web farm could not be ruled out: there are farm signs, servers that could not be checked, or none were checked.'
             if (-not (Read-Typed 'If you are sure no other server uses these keys,' 'NOFARM')) { Write-Stop 'Stopped; nothing was changed.'; return }
         } else { Write-Ok 'no other server shares these keys' }
-        if ($peerFiles.Count) { $plan = Invoke-Rotation -Peers $peerFiles; if ($plan.Status -ne 'REPORT_ONLY') { Write-Stop "$($plan.Detail). Nothing was changed."; return } }
+        $plan = Invoke-Rotation -Peers $peerFiles -FarmChecked
+        if ($plan.Status -ne 'REPORT_ONLY') { Write-Stop "$($plan.Detail). Nothing was changed."; return }
     }
 
     Write-Title 'Step 5 of 6: rotate'
@@ -221,22 +239,25 @@ function Invoke-CheckAndFix {
     Write-Info '- everyone signed in to these sites is signed out'
     if (-not (Read-Typed 'Rotate now?' 'ROTATE')) { Write-Info 'Not rotated. Nothing was changed.'; Remove-Item Env:Force -ErrorAction SilentlyContinue; return }
 
-    $res = Invoke-Rotation -Apply -Peers $peerFiles
+    $res = Invoke-Rotation -Apply -Peers $peerFiles -FarmChecked
     Remove-Item Env:Force -ErrorAction SilentlyContinue
     Write-Host ''
     Show-Result $res | Out-Host
     if ($res.Backup) { Write-Host "  Backup: $($res.Backup)" -ForegroundColor Cyan }
     $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
     if ($res.Status -eq 'DONE') { Set-StateValue 'nemesiisKeyRotation' "DONE ${now}Z (rotated, key mode $($res.KeyMode)) - now change the web.config passwords and secrets at their source" }
-    elseif ($res.Status -eq 'FAILED') { Set-StateValue 'nemesiisKeyRotation' ("ROTATE - last attempt FAILED ${now}Z: $($res.Detail)".Substring(0, [math]::Min(150, "ROTATE - last attempt FAILED ${now}Z: $($res.Detail)".Length))) }
+    elseif ($res.Status -in 'FAILED', 'PARTIAL') {
+        $f = "ROTATE - last attempt $($res.Status) ${now}Z: $($res.Detail)"
+        Set-StateValue 'nemesiisKeyRotation' $(if ($f.Length -gt 150) { $f.Substring(0, 147) + '...' } else { $f })
+    }
 
     Write-Title 'Step 6 of 6: do the sites still answer?'
     $cmp = @(Compare-SiteHealth $before)
     Show-SiteHealth $cmp
     $broken = @($cmp | Where-Object { $_.Broken })
-    if ($res.Status -eq 'FAILED' -or $broken.Count) {
+    if ($res.Status -in 'FAILED', 'PARTIAL' -or $broken.Count) {
         Write-Host ''
-        if ($res.Status -eq 'FAILED') { Write-Warn "the rotation did not finish: $($res.Detail)" }
+        if ($res.Status -ne 'DONE') { Write-Warn "the rotation did not finish completely: $($res.Detail)" }
         if ($broken.Count) { Write-Warn "$($broken.Count) site(s) stopped answering after the rotation. An app that encrypted data with the old key can fail like this." }
         if ($res.Backup -and (Read-YesNo 'Roll back to the old keys now?' $false)) {
             $b = Get-RotationBackup | Where-Object { $_.Folder -eq $res.Backup }
@@ -300,14 +321,20 @@ function Invoke-Rollback($Backup) {
 # ---------------- main ----------------
 try {
     $NemesiisLibrary = $true
-    . (Join-Path $toolDir 'Rotate-IISMachineKey.ps1')
+    . (Assert-ToolFile 'Rotate-IISMachineKey.ps1')
 } catch {
     Write-Host "Could not load Rotate-IISMachineKey.ps1 from ${toolDir}: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host 'If antivirus removed it, exclude that folder and run Nemesiis.ps1 again.' -ForegroundColor Red
     exit 1
 }
-$logDir = Join-Path "$env:SystemDrive\IR" ("Nemesiis-$env:COMPUTERNAME-" + (Get-Date -Format 'yyyyMMdd-HHmm'))
-Set-SecureFolder $logDir
+try {
+    Initialize-ToolkitFolder (Join-Path $toolkitRoot 'Logs')
+    $logDir = Join-Path $toolkitRoot ('Logs\' + "$env:COMPUTERNAME-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Set-SecureFolder $logDir -New
+} catch {
+    Write-Host "Stopped: $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
 try { Start-Transcript -LiteralPath (Join-Path $logDir 'session.txt') | Out-Null } catch { }
 try {
     while ($true) {
