@@ -55,6 +55,12 @@ try {
 }
 
 # What the servers will see
-$live = Invoke-RestMethod "https://github.com/$repo/releases/latest/download/manifest.json"
+# A new release takes a few seconds to be served
+$live = $null
+foreach ($i in 1..12) {
+    try { $live = Invoke-RestMethod "https://github.com/$repo/releases/latest/download/manifest.json" } catch { }
+    if ($live.version -eq $Version) { break }
+    Start-Sleep -Seconds 5
+}
 if ($live.version -ne $Version) { throw "GitHub serves version $($live.version) as latest, not $Version" }
 Write-Output "Released v$Version. Download link: https://github.com/$repo/releases/latest/download/Nemesiis.ps1"
