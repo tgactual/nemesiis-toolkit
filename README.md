@@ -8,8 +8,10 @@ server you decide to rotate. Detection runs from NinjaOne (see below).
 
 In Windows PowerShell started as administrator:
 ```
-[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; iwr https://github.com/tgactual/nemesiis-toolkit/releases/latest/download/Nemesiis.ps1 -OutFile $env:TEMP\Nemesiis.ps1 -UseBasicParsing; powershell -ExecutionPolicy Bypass -File $env:TEMP\Nemesiis.ps1
+irm https://github.com/tgactual/nemesiis-toolkit/releases/latest/download/Nemesiis.ps1 | iex
 ```
+If that fails with "Could not create SSL/TLS secure channel", the server's PowerShell doesn't use TLS 1.2 by default:
+run `[Net.ServicePointManager]::SecurityProtocol = 'Tls12'` first, then the line above.
 
 `Nemesiis.ps1` fetches the latest release each time, checks every file's SHA-256 against the release manifest, and
 starts the guided tool. Without internet access it uses the last verified copy on the server.

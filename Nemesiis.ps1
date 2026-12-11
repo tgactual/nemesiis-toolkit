@@ -1,9 +1,11 @@
 <#
 .SYNOPSIS
     Downloads the current NemesIIS / IIS2Bleed toolkit from GitHub, checks every file against the release manifest,
-    and starts the guided tool. Keep this file; it fetches updates by itself each time it runs.
+    and starts the guided tool.
 .DESCRIPTION
     Run it in Windows PowerShell started as administrator:
+        irm https://github.com/tgactual/nemesiis-toolkit/releases/latest/download/Nemesiis.ps1 | iex
+    or, saved as a file:
         powershell -ExecutionPolicy Bypass -File .\Nemesiis.ps1
 
     1. Reads manifest.json of the latest release of github.com/tgactual/nemesiis-toolkit.
@@ -14,7 +16,7 @@
     It refuses folders that already exist with other permissions or that are links, and says which.
     Antivirus that removes a toolkit file is reported by name; exclude %ProgramData%\Dizparc-Nemesiis.
 #>
-$bootstrapVersion = '1.0'
+$bootstrapVersion = '1.1'
 $repo   = 'tgactual/nemesiis-toolkit'
 $root   = Join-Path $env:ProgramData 'Dizparc-Nemesiis'
 $appDir = Join-Path $root 'app'
@@ -128,4 +130,6 @@ foreach ($f in $m.files) {
     if (-not (Test-Path -LiteralPath $p)) { Write-Fail "$($f.name) is gone from $runDir; antivirus probably removed it. Exclude $root and run this again."; return }
     if ((Get-Sha256 $p) -ne $f.sha256.ToLower()) { Write-Fail "$($f.name) in $runDir does not match the release. Nothing was run. Delete $runDir and run this again."; return }
 }
+# Run through irm | iex the tool files still meet the execution policy; this window only, verified files only
+try { Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force -ErrorAction Stop } catch { }
 & (Join-Path $runDir 'Nemesiis-Tool.ps1')
