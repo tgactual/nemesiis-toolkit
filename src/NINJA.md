@@ -23,7 +23,7 @@ The name is what the scripts write to; the label is what technicians see in colu
 | `nemesiisAttemptCount` | NemesIIS: exploit attempts | Integer | All exploit requests found in IIS logs |
 | `nemesiisLastSeen` | NemesIIS: last hit (UTC) | Text | Time of the last successful exploit, else the last attempt |
 | `nemesiisDetails` | NemesIIS: scan details | Multi-line | Evidence: OS, .NET and patch build, IIS, log stats, 200 and 500 requests, sources, ASP.NET events, IIS2Bleed pattern, explicit machineKey files, w3wp process history, attacker files, review leads |
-| `nemesiisKeyRotation` | Nemes IIS: Key Rotation | Text | Rotation advice, read by Rotate-IISMachineKey.ps1 (see Machine key rotation) |
+| `nemesiisKeyRotation` | Nemes IIS: Key Rotation | Text | Rotation advice from the detector; the rotation writes its outcome here (see Machine key rotation) |
 
 Limits that matter: Text 200 characters, Multi-line 10,000 (the scripts cut details at 9,900).
 
@@ -181,16 +181,19 @@ For a person on the server, use the interactive toolkit (see the main README): i
 check and the rollback menu. `src/Rotate-IISMachineKey.ps1` also runs on its own from NinjaOne, on each server
 Detect-Nemesiis flagged; it needs no variables and rotates whenever it runs, except:
 
-- BLOCKED when the advice says `PATCH FIRST` or `NO FIX`, or the IIS2Bleed build or a pending reboot says the fix
-  isn't in effect: a key rotated while the hole is open can be read again.
+- BLOCKED when the IIS2Bleed build or a pending reboot says the fix isn't in effect: a key rotated while the hole is
+  open can be read again.
 - BLOCKED when a membership provider stores passwords encrypted with the machine key (`Force = true` overrides).
-- ALREADY_DONE when the advice says `DONE` (`Force = true` rotates again).
+- BLOCKED when a machine key is written into web.config, since other servers may share it: use the toolkit, which
+  checks for a web farm (`Force = true` overrides when you know there is none).
+- ALREADY_DONE when the server was rotated before (`Force = true` rotates again).
+It doesn't read the detector's advice; the rotation marker it writes is what turns the advice into `DONE`.
 - OUT_OF_SCOPE on SharePoint, Exchange, a client OS or a server without IIS.
 
 Don't run it across the fleet: every run signs users out. It backs up every file and registry value it changes to
 `%ProgramData%\Dizparc-Nemesiis\Backups\<time>-<server>` and verifies the copies before changing anything; roll back
-with the toolkit's menu option 2. On its own it doesn't change farm peers: for `ROTATE MANUAL` servers use the toolkit.
-After DONE or FAILED it writes the outcome to `nemesiisKeyRotation`. Optional variables: `Apply = false` (dry run),
+with the toolkit's menu option 2.
+After DONE, FAILED or PARTIAL it writes the outcome to `nemesiisKeyRotation`. Optional variables: `Apply = false` (dry run),
 `KeyMode` (Replace or Remove), `Force`, `BackupRoot`.
 
 Both scripts keep their result in `HKLM\SOFTWARE\Dizparc\Nemesiis` (one value per field) and print it, so they work

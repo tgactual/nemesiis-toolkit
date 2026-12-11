@@ -1,12 +1,13 @@
 <#
 .SYNOPSIS
-    Guided NemesIIS (CVE-2026-142748) and IIS2Bleed (CVE-2026-145705) check, machine key rotation and rollback for one
-    IIS server. Started by Nemesiis.ps1, which downloads and verifies the current version.
+    Guided ASP.NET machine key rotation and rollback for one IIS server where NemesIIS (CVE-2026-142748) or IIS2Bleed
+    (CVE-2026-145705) was found. It does no detection: run it where the attack was already found, or on any exposed
+    server you decide to rotate. Started by Nemesiis.ps1, which downloads and verifies the current version.
 .DESCRIPTION
     Menu:
-      1. Check this server and fix what is needed:
-           checks before anything runs -> scan (read-only) -> investigation (read-only, when attacked) ->
-           web farm check -> site check -> rotation with a verified backup -> site check again -> what is left.
+      1. Rotate the machine keys:
+           checks before anything runs -> what would change -> web farm check -> site check ->
+           rotation with a verified backup -> site check again -> what is left.
            Stops and explains when something is wrong; asks before every change; offers the rollback when a site
            stops answering after the rotation.
       2. Roll back a machine key rotation from one of this server's backups.
@@ -63,13 +64,13 @@ function Test-Preflight {
     $free = [math]::Round((Get-PSDrive -Name $env:SystemDrive.TrimEnd(':')).Free / 1GB, 1)
     if ($free -ge 1) { Write-Ok "$free GB free on $env:SystemDrive" } else { Write-Warn "only $free GB free on $env:SystemDrive; logs and backups need some room" }
     if (Get-Service -Name W3SVC -ErrorAction SilentlyContinue) { Write-Ok 'IIS is installed' }
-    else { Write-Ok 'IIS is not installed: this server is not affected by NemesIIS or IIS2Bleed'; $script:noIis = $true }
+    else { Write-Ok 'IIS is not installed: no machine keys to rotate'; $script:noIis = $true }
     if ((Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
         (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')) {
         Write-Warn 'a restart is pending: updates may be installed but not loaded; rotation waits until after the restart'
     }
-    if (Get-Service -Name SPTimerV4 -ErrorAction SilentlyContinue) { Write-Warn 'SharePoint server: the scan runs, but rotate keys with Update-SPMachineKey, not this tool' }
-    if (Get-Service -Name MSExchangeServiceHost, MSExchangeIS -ErrorAction SilentlyContinue) { Write-Warn 'Exchange server: the scan runs, but this tool does not rotate Exchange keys' }
+    if (Get-Service -Name SPTimerV4 -ErrorAction SilentlyContinue) { Write-Warn 'SharePoint server: rotate keys with Update-SPMachineKey, not this tool' }
+    if (Get-Service -Name MSExchangeServiceHost, MSExchangeIS -ErrorAction SilentlyContinue) { Write-Warn 'Exchange server: this tool does not rotate Exchange keys' }
     -not $stop
 }
 
@@ -130,69 +131,36 @@ function Show-SiteHealth($Rows) {
     }
 }
 
-# ---------------- 1. check and fix ----------------
+# ---------------- 1. rotate ----------------
 function Invoke-CheckAndFix {
-    Write-Title 'Step 1 of 6: checks before anything runs'
+    Write-Title 'Step 1 of 4: checks before anything runs'
     $script:noIis = $false
+    foreach ($v in 'Apply', 'Force', 'KeyMode', 'BackupRoot') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
     if (-not (Test-Preflight)) { Write-Host ''; Write-Host 'Stopped: fix the STOP items above and run it again. Nothing was changed.' -ForegroundColor Red; return }
     if ($script:noIis) { Write-Host ''; Write-Host 'Nothing to do on this server.' -ForegroundColor Green; return }
 
-    Write-Title 'Step 2 of 6: scan (read-only, usually 1-5 minutes)'
-    $started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
-    foreach ($v in 'Apply', 'Force', 'KeyMode', 'daysBack', 'BackupRoot') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-    & (Assert-ToolFile 'Detect-Nemesiis.ps1') *>&1 | Tee-Object -FilePath (Join-Path $logDir 'scan.txt') | Out-Host
-    $state   = Get-ItemProperty -Path $stateKey -ErrorAction SilentlyContinue
-    $status  = "$($state.nemesiisStatus)"
-    $advice  = "$($state.nemesiisKeyRotation)"
-    $details = "$($state.nemesiisDetails)"
-    $scanned = if ($details -match '^Scanned (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)Z') { $Matches[1] } else { '' }
-    if (-not $scanned -or $scanned -lt $started -or $status -like 'SCAN FAILED*') {
-        Write-Stop "the scan did not finish; see the output above and $logDir\scan.txt. Nothing was changed."
-        return
-    }
-    Write-Host ''
-    $color = if ($status -match '^[01] ') { 'Red' } elseif ($status -match '^(2|3|4)') { 'Yellow' } else { 'Green' }
-    Write-Host "  Status:       $status" -ForegroundColor $color
-    Write-Host "  Machine keys: $advice" -ForegroundColor $color
-    switch -Regex ($status) {
-        '^[01] '  { Write-Info 'Attacker code most likely ran on this server. Treat it as an incident: do not wipe anything, keep the logs.' }
-        '^2 '     { Write-Info 'Exploit attempts while the server was not patched. Whether code ran is not proven either way.' }
-        '^3 '     { Write-Info 'No attempts seen, but the server is not patched (or not restarted after patching).' }
-        '^4 '     { Write-Info 'Exploit attempts were seen, but the server was patched and nothing shows that code ran.' }
-        '^OK'     { Write-Info 'Patched and no attempts seen.' }
-    }
-
-    Write-Title 'Step 3 of 6: investigation (read-only)'
-    if ($status -match 'COMPROMISED|ATTACK|IIS2BLEED') {
-        if (Read-YesNo 'Decode what the attacker sent and check what could have leaked (1-10 minutes)?' $true) {
-            & (Assert-ToolFile 'Investigate-NemesiisHost.ps1') *>&1 | Tee-Object -FilePath (Join-Path $logDir 'investigation.txt') | Out-Host
-            Write-Info "Saved in $logDir\investigation.txt"
-        } else { Write-Info 'Skipped.' }
-    } else { Write-Info 'Not needed: no exploit attempts seen.' }
-
-    Write-Title 'Step 4 of 6: machine keys - what would change'
+    Write-Title 'Step 2 of 4: machine keys - what would change (read-only)'
     $plan = Invoke-Rotation
     Show-Result $plan | Out-Host
-    switch ($plan.Status) {
-        'OUT_OF_SCOPE' { Write-Info "Not rotated here: $($plan.Detail)."; Show-Left $status $advice $details; return }
-        'ALREADY_DONE' { Write-Ok 'Already rotated, and no successful exploit since.'; Show-Left $status $advice $details; return }
-        'BLOCKED'      { Write-Stop "$($plan.Detail). Nothing was changed."; Show-Left $status $advice $details; return }
+    if ($plan.Status -eq 'ALREADY_DONE') {
+        Write-Warn "this server was already rotated $($plan.RotatedAt) (server time)"
+        if (-not (Read-YesNo 'Rotate again (only needed after a new attack since then)?' $false)) { Show-Left $plan; return }
+        $env:Force = 'true'
+        $plan = Invoke-Rotation
     }
-    if ($advice -match '^ROTATE') { Write-Info 'Rotation is needed on this server.' }
-    elseif ($advice -match '^OPTIONAL') {
-        if (-not (Read-YesNo 'No attempts seen, so rotating is optional (CISA advises it on internet-facing servers). Rotate anyway?' $false)) { Show-Left $status $advice $details; return }
-        $env:Force = 'true'
-    } else {
-        Write-Info 'The scan says rotation is not needed.'
-        if (-not (Read-YesNo 'Rotate anyway?' $false)) { Show-Left $status $advice $details; return }
-        $env:Force = 'true'
+    switch ($plan.Status) {
+        'OUT_OF_SCOPE' { Write-Info "Not rotated here: $($plan.Detail)."; return }
+        'BLOCKED'      {
+            # A key in web.config is the farm question the next step answers; everything else stops here
+            if (-not ($plan.Detail -like 'machine key written into web.config*')) { Write-Stop "$($plan.Detail). Nothing was changed."; Show-Left $plan; return }
+        }
     }
 
     # Web farm: a key written into web.config may be shared with other servers, which then need the same new key
     $explicit = @($plan.Items | Where-Object { $_.Kind -eq 'explicit' } | ForEach-Object { $_.File } | Sort-Object -Unique)
     $peerFiles = @()
     if ($explicit.Count) {
-        Write-Title 'Step 4b: web farm check (read-only)'
+        Write-Title 'Step 2b: web farm check (read-only)'
         Write-Info "$($explicit.Count) web.config file(s) here have a machine key written into them. If another server runs the same"
         Write-Info 'site with the same key, it has to get the same new key in the same run, or sign-ins fail between servers.'
         foreach ($s in $plan.FarmSignals) { Write-Warn $s }
@@ -222,19 +190,18 @@ function Invoke-CheckAndFix {
             Write-Warn 'A web farm could not be ruled out: there are farm signs, servers that could not be checked, or none were checked.'
             if (-not (Read-Typed 'If you are sure no other server uses these keys,' 'NOFARM')) { Write-Stop 'Stopped; nothing was changed.'; return }
         } else { Write-Ok 'no other server shares these keys' }
-        $plan = Invoke-Rotation -Peers $peerFiles -FarmChecked
-        if ($plan.Status -ne 'REPORT_ONLY') { Write-Stop "$($plan.Detail). Nothing was changed."; return }
     }
+    $plan = Invoke-Rotation -Peers $peerFiles -FarmChecked
+    if ($plan.Status -ne 'REPORT_ONLY') { Write-Stop "$($plan.Detail). Nothing was changed."; Show-Left $plan; return }
 
-    Write-Title 'Step 5 of 6: rotate'
+    Write-Title 'Step 3 of 4: rotate'
     Write-Info 'Checking that the sites answer now, to compare afterwards...'
     $before = @(Get-SiteHealth)
     Show-SiteHealth $before
-    $files = @($plan.Items | Where-Object { $_.Kind -eq 'explicit' } | ForEach-Object { $_.File } | Sort-Object -Unique)
     Write-Host ''
     Write-Info 'What happens now:'
     Write-Info "- every file below is copied to $backupRoot\<time>-$env:COMPUTERNAME and checked against the original first"
-    Write-Info "- new keys in $($files.Count) web.config file(s) here$(if ($peerFiles.Count) { " and $($peerFiles.Count) on other servers" })"
+    Write-Info "- new keys in $($explicit.Count) web.config file(s) here$(if ($peerFiles.Count) { " and $($peerFiles.Count) on other servers" })"
     Write-Info "- auto-generated keys of $(@($plan.Pools).Count) app pool(s) backed up and cleared; IIS stops and starts (a few seconds)"
     Write-Info '- everyone signed in to these sites is signed out'
     if (-not (Read-Typed 'Rotate now?' 'ROTATE')) { Write-Info 'Not rotated. Nothing was changed.'; Remove-Item Env:Force -ErrorAction SilentlyContinue; return }
@@ -244,14 +211,13 @@ function Invoke-CheckAndFix {
     Write-Host ''
     Show-Result $res | Out-Host
     if ($res.Backup) { Write-Host "  Backup: $($res.Backup)" -ForegroundColor Cyan }
+    # Keeps the NinjaOne field (and its local copy) in step with the rotation
     $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
-    if ($res.Status -eq 'DONE') { Set-StateValue 'nemesiisKeyRotation' "DONE ${now}Z (rotated, key mode $($res.KeyMode)) - now change the web.config passwords and secrets at their source" }
-    elseif ($res.Status -in 'FAILED', 'PARTIAL') {
-        $f = "ROTATE - last attempt $($res.Status) ${now}Z: $($res.Detail)"
-        Set-StateValue 'nemesiisKeyRotation' $(if ($f.Length -gt 150) { $f.Substring(0, 147) + '...' } else { $f })
-    }
+    $f = if ($res.Status -eq 'DONE') { "DONE ${now}Z (rotated, key mode $($res.KeyMode)) - now change the web.config passwords and secrets at their source" }
+         elseif ($res.Status -in 'FAILED', 'PARTIAL') { "ROTATE - last attempt $($res.Status) ${now}Z: $($res.Detail)" }
+    if ($f) { Set-StateValue 'nemesiisKeyRotation' $(if ($f.Length -gt 150) { $f.Substring(0, 147) + '...' } else { $f }) }
 
-    Write-Title 'Step 6 of 6: do the sites still answer?'
+    Write-Title 'Step 4 of 4: do the sites still answer?'
     $cmp = @(Compare-SiteHealth $before)
     Show-SiteHealth $cmp
     $broken = @($cmp | Where-Object { $_.Broken })
@@ -266,21 +232,15 @@ function Invoke-CheckAndFix {
         }
         Write-Info "Roll back later with menu option 2 (backup $($res.Backup))."
     } elseif ($res.Status -eq 'DONE') { Write-Ok 'every site that answered before still answers' }
-    Show-Left $status "$((Get-ItemProperty -Path $stateKey -ErrorAction SilentlyContinue).nemesiisKeyRotation)" $details
+    Show-Left $res
 }
 
-function Show-Left([string]$Status, [string]$Advice, [string]$Details) {
+function Show-Left($Res) {
     Write-Title 'What is left'
-    $todo = New-Object System.Collections.Generic.List[string]
-    if ($Status -match '^[01] ') { $todo.Add('COMPROMISED: attacker code ran. New keys do not remove backdoors: handle it as an incident (isolate, keep the logs) and consider rebuilding the server.') }
-    if ($Status -match 'restart needed') { $todo.Add('Restart the server: the patch is installed but not loaded yet. Then run this again.') }
-    elseif ($Status -match 'no fix for this OS') { $todo.Add('No fix exists for this Windows version: take it off the internet or retire it.') }
-    elseif ($Status -match 'NOT PATCHED') { $todo.Add('Install the December .NET Framework and Windows updates, restart, then run this again.') }
-    if ($Advice -match '^(ROTATE|PATCH FIRST)') { $todo.Add("Machine keys: $Advice") }
-    if ($Details -match 'Secrets in web.config \(names only\): connection strings with a password (\d+) \| other (\d+)' -and ([int]$Matches[1] + [int]$Matches[2])) {
-        $todo.Add("Change the $([int]$Matches[1] + [int]$Matches[2]) password(s)/secret(s) in web.config at their source (database, storage, API); names in $logDir\scan.txt.")
-    }
-    if ($todo.Count) { $todo | ForEach-Object { Write-Host "  - $_" -ForegroundColor Yellow } } else { Write-Ok 'nothing: patched, and nothing needs rotating' }
+    $pw = @($Res.Items | Where-Object { $_.Kind -eq 'password' })
+    if ($Res.Status -eq 'BLOCKED') { Write-Host "  - Machine keys not rotated: $($Res.Detail)" -ForegroundColor Yellow }
+    if ($pw.Count) { Write-Host "  - Change the $($pw.Count) connection string password(s) listed above at their source (database, storage, API) and in web.config together." -ForegroundColor Yellow }
+    Write-Host '  - New keys do not remove backdoors: if attacker code ran on this server, handle it as an incident (isolate, keep the logs, clean or rebuild).' -ForegroundColor Yellow
     Write-Info "Output saved in $logDir"
 }
 
@@ -339,8 +299,8 @@ try { Start-Transcript -LiteralPath (Join-Path $logDir 'session.txt') | Out-Null
 try {
     while ($true) {
         Write-Host ''
-        Write-Host "NemesIIS / IIS2Bleed toolkit $toolkitVersion on $env:COMPUTERNAME" -ForegroundColor Cyan
-        Write-Host '  1  Check this server and fix what is needed (guided; asks before every change)'
+        Write-Host "NemesIIS / IIS2Bleed machine key rotation $toolkitVersion on $env:COMPUTERNAME" -ForegroundColor Cyan
+        Write-Host '  1  Rotate the machine keys (guided; asks before every change)'
         Write-Host '  2  Roll back a machine key rotation'
         Write-Host '  3  List the backups'
         Write-Host '  Q  Quit'

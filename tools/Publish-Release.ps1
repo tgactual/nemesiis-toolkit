@@ -18,7 +18,8 @@ if (git status --porcelain) { throw 'Uncommitted changes: commit them first, so 
 if ((git rev-parse --abbrev-ref HEAD) -ne 'main') { throw 'Releases are made from main.' }
 if (git tag --list "v$Version") { throw "v$Version already exists." }
 
-$toolFiles = 'Nemesiis-Tool.ps1', 'Detect-Nemesiis.ps1', 'Investigate-NemesiisHost.ps1', 'Rotate-IISMachineKey.ps1'
+# Detection scripts stay in src/ for NinjaOne; the downloadable tool only rotates
+$toolFiles = 'Nemesiis-Tool.ps1', 'Rotate-IISMachineKey.ps1'
 $all = @($toolFiles | ForEach-Object { Join-Path $root "src/$_" }) + (Join-Path $root 'Nemesiis.ps1')
 foreach ($f in $all) {
     $errs = $null; $tok = $null

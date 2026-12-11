@@ -11,17 +11,20 @@
 
     Two ways to run it:
       - On its own (NinjaOne, a console): it needs no variables. In a console it shows what it found and asks
-        "Rotate ... now? [y/N]"; unattended it rotates. Run it on the servers Detect-Nemesiis flagged, not across
-        the fleet: every run signs users out.
+        "Rotate ... now? [y/N]"; unattended it rotates. Run it on servers where NemesIIS or IIS2Bleed was found, not
+        across the fleet: every run signs users out. It does no detection of its own.
       - From Nemesiis-Tool.ps1, which dot-sources it with $NemesiisLibrary = $true and uses its functions for the
         guided rotation, the web farm check and the rollback.
 
-    Stops (BLOCKED) when Detect-Nemesiis says PATCH FIRST or NO FIX, or the IIS2Bleed build or a pending reboot says
-    the fix isn't in effect: a key rotated while the hole is open can be read again. Also stops when a membership
+    Stops (BLOCKED) when the Windows build or a pending reboot says the IIS2Bleed fix isn't in effect: a key rotated
+    while the hole is open can be read again. Also stops when a membership
     provider stores passwords encrypted with the machine key (passwordFormat="Encrypted"): those can't be read after
     a rotation, unless Force = true. Warns when dataProtectorType is set: sign-ins then don't use these keys.
-    Rotating is not remediation: after attacker code ran, backdoors stay until the server is cleaned or rebuilt. Skips (ALREADY_DONE) when
-    Detect-Nemesiis says DONE, unless Force = true. Out of scope: client Windows, no IIS, SharePoint, Exchange.
+    Also stops when a machine key is written into web.config and no web farm check was done (the tool does one), since
+    other servers may share that key, unless Force = true.
+    Rotating is not remediation: after attacker code ran, backdoors stay until the server is cleaned or rebuilt. Skips
+    (ALREADY_DONE) when this server was rotated before, unless Force = true. Out of scope: client Windows, no IIS,
+    SharePoint, Exchange.
 
     What it does:
       1. Backs up every web.config it will change to %ProgramData%\Dizparc-Nemesiis\Backups\<time>-<server>
@@ -33,7 +36,7 @@
       3. Stops IIS, backs up and deletes the auto-generated keys of every application pool account (HKLM
          AutoGenKeys and the account's profile, .NET 2.0 and 4.x, 32- and 64-bit), starts IIS again. ASP.NET
          makes new keys on the next request. IIS is down for a few seconds.
-      4. Records the rotation in HKLM\SOFTWARE\Axon\IISKeyRotate (IIS2heal's marker); Detect-Nemesiis then shows DONE.
+      4. Records the rotation in HKLM\SOFTWARE\Axon\IISKeyRotate (IIS2heal's marker), which Detect-Nemesiis also reads.
 
     Never prints key values; farm checks compare a short SHA-256 fingerprint. Connection-string passwords are listed,
     not changed: change each at its source.
@@ -43,11 +46,11 @@
 
     Result         Exit  Meaning
     DONE           0     keys rotated on this run
-    ALREADY_DONE   0     Detect-Nemesiis says DONE (Force = true rotates again)
+    ALREADY_DONE   0     rotated before on this server (Force = true rotates again)
     FAILED         1     a step failed; IIS is started again either way, and the backup is kept
     PARTIAL        1     rotated, but some keys could not be (encrypted section, unreadable file, unknown account)
     BLOCKED        2     patch not in effect yet, reboot pending, Shared Configuration, encrypted membership passwords,
-                         or ROTATE MANUAL (possible web farm) without the tool's farm check
+                         or a key in web.config (possible web farm) without the tool's farm check
     OUT_OF_SCOPE   0     not Windows Server, no IIS, SharePoint or Exchange
     ERROR          4     could not run
     REPORT_ONLY    0     Apply = false: shows what would change
@@ -55,15 +58,15 @@
     Options (NinjaOne script variables, or $env:Name = 'value' before running in a console):
       Apply      = true|false      false: report only. Not set: a console asks, unattended rotates
       KeyMode    = Replace|Remove  keys written into web.config (default Replace)
-      Force      = true            rotate again although Detect-Nemesiis says DONE, or despite encrypted membership passwords
+      Force      = true            rotate again, despite encrypted membership passwords, or a key in web.config without a farm check
       BackupRoot = <folder>        where backups go (default %ProgramData%\Dizparc-Nemesiis\Backups)
 
 .NOTES
-    Dizparc version 2.0, 2026-12-11. Windows PowerShell 5.1 or later, as administrator or SYSTEM.
+    Dizparc version 2.1, 2026-12-11. Windows PowerShell 5.1 or later, as administrator or SYSTEM.
 #>
 
-$rotateVersion = '2.0'
-# Detect-Nemesiis keeps its result here; the NinjaOne field nemesiisKeyRotation is a copy of the same value
+$rotateVersion = '2.1'
+# Local copy of the NinjaOne field nemesiisKeyRotation, which the rotation updates after a run
 $stateKey   = 'HKLM:\SOFTWARE\Dizparc\Nemesiis'
 # Own root, so it never meets folders other tools made under ProgramData
 $toolkitRoot = Join-Path $env:ProgramData 'Dizparc-Nemesiis'
@@ -571,7 +574,7 @@ function Invoke-Rotation {
     $force   = Test-Truthy $env:Force
     $keyMode = if ($env:KeyMode -match '^\s*remove\s*$') { 'Remove' } else { 'Replace' }
 
-    $r = [pscustomobject]@{ Status = ''; Detail = ''; Gate = ''; KeyMode = $keyMode; Items = @(); Pools = @(); Backup = $null; Advice = ''; FarmSignals = @(); PeerFiles = @() }
+    $r = [pscustomobject]@{ Status = ''; Detail = ''; Gate = ''; KeyMode = $keyMode; Items = @(); Pools = @(); Backup = $null; RotatedAt = ''; FarmSignals = @(); PeerFiles = @() }
 
     if ((Get-RegValue 'SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'InstallationType') -notlike 'Server*') {
         $r.Status = 'OUT_OF_SCOPE'; $r.Detail = 'not Windows Server'; return $r
@@ -589,10 +592,7 @@ function Invoke-Rotation {
 
     $gate   = Get-PatchGate
     $r.Gate = $gate.Text
-    # Detect-Nemesiis's advice decides only whether rotating would hold; local copy first, for servers outside NinjaOne
-    $advice = "$((Get-ItemProperty -Path $stateKey -Name nemesiisKeyRotation -ErrorAction SilentlyContinue).nemesiisKeyRotation)".Trim()
-    if (-not $advice -and (Get-Command Ninja-Property-Get -ErrorAction SilentlyContinue)) { $advice = "$(Ninja-Property-Get nemesiisKeyRotation)".Trim() }
-    $r.Advice = $advice
+    $r.RotatedAt = "$((Get-ItemProperty -Path 'HKLM:\SOFTWARE\Axon\IISKeyRotate' -Name RotatedAt -ErrorAction SilentlyContinue).RotatedAt)".Trim()
 
     # With Shared Configuration, IIS runs from a copy elsewhere and the local file is stale
     try {
@@ -615,23 +615,20 @@ function Invoke-Rotation {
     $peerFiles     = @($Peers | ForEach-Object { $_.File } | Sort-Object -Unique)
     $r.PeerFiles   = $peerFiles
 
-    # A new successful exploit after a rotation turns the advice back to ROTATE, so only DONE skips
-    if ($advice -match '^DONE' -and -not $force) {
-        $r.Status = 'ALREADY_DONE'; $r.Detail = "$advice; Force = true rotates again"; return $r
-    }
-    if ($advice -match '^(PATCH FIRST|NO FIX)') {
-        $r.Status = 'BLOCKED'; $r.Detail = "Detect-Nemesiis says: $($advice.Split(',')[0]); patch, restart and scan again before rotating"; return $r
+    # A second run would sign everyone out again for nothing, unless there was a new attack since
+    if ($r.RotatedAt -and -not $force) {
+        $r.Status = 'ALREADY_DONE'; $r.Detail = "rotated $($r.RotatedAt) (server time); Force = true rotates again"; return $r
     }
     if ($gate.Covered -and -not $gate.Ok) {
         $r.Status = 'BLOCKED'
-        $r.Detail = $(if ($gate.Reboot) { 'a restart is pending; restart, scan again, then rotate' } else { 'the IIS2Bleed fix is not installed yet; patch and restart first' })
+        $r.Detail = $(if ($gate.Reboot) { 'a restart is pending; restart, then rotate' } else { 'the IIS2Bleed fix is not installed yet; patch and restart first' })
         return $r
     }
     $stored = @($r.Items | Where-Object { $_.Kind -eq 'stored' })
     if ($stored.Count -and -not $force) {
         $r.Status = 'BLOCKED'; $r.Detail = "$($stored[0].Detail) ($($stored[0].File)); decrypt and re-encrypt with the new key first, or Force = true"; return $r
     }
-    if ($explicitFiles.Count -and -not $peerFiles.Count -and -not $FarmChecked -and -not $force -and $advice -match 'MANUAL') {
+    if ($explicitFiles.Count -and -not $peerFiles.Count -and -not $FarmChecked -and -not $force) {
         $r.Status = 'BLOCKED'; $r.Detail = 'machine key written into web.config, and other servers may share it: use Nemesiis-Tool.ps1 (it checks for a web farm), or Force = true if none does'; return $r
     }
     if ($peerFiles.Count -and $keyMode -eq 'Remove') {
@@ -856,9 +853,7 @@ function Show-Result {
     param($Res)
     if (-not $Res) { return }
     Write-Output ('RESULT: {0} | Host: {1} | {2} | key mode {3} | {4}' -f $Res.Status, $env:COMPUTERNAME, $(if ($Res.Gate) { $Res.Gate } else { 'n/a' }), $Res.KeyMode, $Res.Detail)
-    if ($Res.Status -ne 'OUT_OF_SCOPE') {
-        Write-Output "Detect-Nemesiis advice: $(if ($Res.Advice) { $Res.Advice } else { 'none saved on this server' })"
-    }
+    if ($Res.RotatedAt) { Write-Output "Rotated before: $($Res.RotatedAt) (server time)" }
     $keyItems  = @($Res.Items | Where-Object { $_.Kind -notin 'password', 'stored', 'protector' })
     foreach ($it in @($Res.Items | Where-Object { $_.Kind -in 'stored', 'protector' })) { Write-Output "WARNING: $($it.Detail) - $($it.File)" }
     $passItems = @($Res.Items | Where-Object { $_.Kind -eq 'password' })
@@ -900,7 +895,7 @@ if (-not $NemesiisLibrary) {
         } else { Write-Output 'Not rotated.' }
     }
 
-    # Same field as Detect-Nemesiis writes; it recomputes the advice from the rotation marker on its next run
+    # Keeps the NinjaOne field (and its local copy) in step with the rotation
     if ($res -and $res.Status -in 'DONE', 'FAILED', 'PARTIAL') {
         $now   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
         $field = if ($res.Status -eq 'DONE') { "DONE ${now}Z (rotated, key mode $($res.KeyMode)) - now change the web.config passwords and secrets at their source" }
