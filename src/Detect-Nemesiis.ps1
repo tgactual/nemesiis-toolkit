@@ -9,7 +9,7 @@
     (new successful exploits, new attempts, status changes such as NOT PATCHED -> PATCHED).
     Writes these global custom fields (Automations: Read/Write):
       nemesiisStatus        Text      see Get-StatusText; the leading number sorts by urgency, the capitals are what groups filter on
-      nemesiisExploitCount  Integer   exploit requests that most likely ran code (200 on an exploit-shaped request, or a header command)
+      nemesiisExploitCount  Integer   exploit requests that most likely ran code (200 on an exploit-shaped request)
       nemesiisAttemptCount  Integer   exploit requests seen in total
       nemesiisLastSeen      Text      '<time> UTC (last successful attack)', '<time> UTC (last attack attempt)' or 'no attacks seen'
       nemesiisDetails       Multi-line evidence summary; the first line says what changed since the previous run
@@ -22,8 +22,8 @@
     An ASP.NET event showing a WinSxS page ran, or a compiler started by w3wp at an exploit time, also overrides the status code.
     Requests match on shape, not only on aspnet_webadmin: any WinSxS page, the logged /:",1) stem, Unicode quotes and line
     separators, VB directives, 3+ dot path segments. A 200 counts as an exploit only on an exploit-shaped request (WinSxS or
-    webadmin target, VB directive, or a "..." traversal with an odd quote); a 500 with win32 status 1236 after 15+ s counts as
-    a command sent in a request header. Known checker/PoC user agents are reported but not counted as exploits.
+    webadmin target, VB directive, or a "..." traversal with an odd quote); a 500 with win32 status 1236 after 15+ s is flagged as a
+    possible command sent in a request header (check EDR). Known checker/PoC user agents are reported, not counted.
     Internet reachability is weighed from public client IPs in the site and HTTPERR logs (IIS binding ports only), a public IP
     on an adapter IIS is bound to, live connections and X-Forwarded-For columns; client IPs are counted, never written out.
     Also reported, without changing the verdict: the IIS2Bleed log pattern and exposure (CVE-2026-145705), web.config files
@@ -36,7 +36,7 @@
       fixed481, fixed48, fixed47 (override the fixed System.Web.dll builds, e.g. 4.8.9366.0).
 #>
 $ErrorActionPreference = 'Stop'
-$version   = '1.13'
+$version   = '1.14'
 $daysBack  = if ($env:daysBack -match '^\d+$') { [int]$env:daysBack } else { 30 }
 $patchFld  = if ($env:patchStatusField) { $env:patchStatusField } else { 'iisCveStatus' }
 $since     = (Get-Date).AddDays(-$daysBack)
@@ -493,16 +493,23 @@ try {
         $d.Add("Logs scanned: $($files.Count) files in $(@($logDirs | Sort-Object -Unique | Where-Object { Test-Path $_ }).Count) dir(s)")
     }
     $scan = @($hits | Where-Object { $_.Scanner })
-    $ok   = @($hits | Where-Object { -not $_.Scanner -and (($_.Status -eq '200' -and $_.Strong) -or $_.Kind -eq 'COMMAND-HEADER') })
+    $ok   = @($hits | Where-Object { -not $_.Scanner -and $_.Status -eq '200' -and $_.Strong })
+    # A slow 500 with an aborted connection matches Field Effect's header-command pattern, but a client that gives up looks
+    # the same: it rules execution in for EDR to check, it does not prove it
+    $hdrCmd = @($hits | Where-Object { -not $_.Scanner -and $_.Kind -eq 'COMMAND-HEADER' })
     $weak200 = @($hits | Where-Object { -not $_.Scanner -and $_.Status -eq '200' -and -not $_.Strong })
     $okCmd = @($ok | Where-Object { $_.Kind -like 'COMMAND*' })
     $byStatus = ($hits | Group-Object Status | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
     $d.Add("Exploit requests: $($hits.Count) $(if ($hits) { "[$byStatus] first $($hits[0].Time) last $($hits[-1].Time) UTC" })")
     if ($ok) {
         $byKind = ($ok | Group-Object Kind | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
-        $d.Add("SUCCESSFUL (HTTP 200, or a 500 after 15+ s with win32 1236 = header command; code most likely ran): $($ok.Count) [$byKind]")
+        $d.Add("SUCCESSFUL (HTTP 200 on an exploit-shaped request, code most likely ran): $($ok.Count) [$byKind]")
         $ok | Sort-Object Time | Select-Object -Last 15 | ForEach-Object { $d.Add("  $($_.Time) UTC  $($_.IP)$(if (-not (Test-PublicIp $_.IP)) { ' (private)' })  $($_.Kind)  $($_.File)") }
         if (-not @($ok | Where-Object { Test-PublicIp $_.IP }).Count) { $d.Add('  ALL FROM INTERNAL ADDRESSES: the own vulnerability scanner (possible false positive), a proxy in front (its logs show the real client), or lateral movement') }
+    }
+    if ($hdrCmd) {
+        $d.Add("POSSIBLE HEADER COMMANDS (HTTP 500 after 15+ s, connection aborted: Field Effect's sign of a command sent in a header): $($hdrCmd.Count) - check EDR at these times")
+        $hdrCmd | Select-Object -Last 10 | ForEach-Object { $d.Add("  $($_.Time) UTC  $($_.IP)  $([int]($_.Ms / 1000)) s  $($_.File)") }
     }
     if ($scan) { $d.Add("Known checker/PoC user agents: $($scan.Count) request(s), $(@($scan | Where-Object { $_.Status -eq '200' }).Count) answered 200 (testing, not counted as exploits)") }
     if ($weak200) { $d.Add("HTTP 200 on requests with only an odd quote or '...' segment: $($weak200.Count) (not counted as exploits; no WinSxS or webadmin target)") }
@@ -680,13 +687,18 @@ try {
         $topPriv = @($src.Private.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3)
         $topShare = if ($src.Lines) { (($topPriv | Measure-Object Value -Sum).Sum) / $src.Lines } else { 0 }
         $proxyCol = @($src.Xff.Keys).Count -gt 0
+        # Attacks that keep arriving through an internal address for hours are internet traffic passed on by a proxy or NAT
+        $intHits = @($hits | Where-Object { -not (Test-PublicIp $_.IP) })
+        $intSpan = if ($intHits.Count -gt 1) { try { ([datetime]::ParseExact($intHits[-1].Time, 'yyyy-MM-dd HH:mm:ss', $null) - [datetime]::ParseExact($intHits[0].Time, 'yyyy-MM-dd HH:mm:ss', $null)).TotalHours } catch { 0 } } else { 0 }
+        $intTop = (($intHits | Group-Object IP | Sort-Object Count -Descending | Select-Object -First 3 | ForEach-Object { $_.Name }) -join ', ')
         $internet =
             if ($pub.Count -ge 5 -or $livePub24.Count) { "REACHABLE - internet clients from $($pub.Count) networks in the logs$(if ($livePub.Count) { ", $($livePub.Count) connected now" })$(if ($src.Last) { ", last $($src.Last) UTC" })" }
             elseif ($xff.Count -ge 5) { "REACHABLE via proxy - the proxy in front forwards internet clients from $($xff.Count) networks" }
+            elseif ($intSpan -ge 6) { "REACHABLE via proxy - internet attacks arrive through $intTop (a proxy or NAT in front)" }
             elseif ($pub.Count) { "LIKELY - internet clients from only $($pub.Count) network(s): VPN users or partners, or a narrow firewall opening" }
             elseif ($nicBound.Count) { "LIKELY - public IP on the server itself with IIS listening on it, but no internet clients in the logs" }
             elseif ($xff.Count) { "LIKELY via proxy - the proxy in front forwards internet clients from $($xff.Count) network(s)" }
-            elseif ($src.Lines -and $topShare -ge 0.95 -and $topPriv.Count -le 3) { "BEHIND PROXY? - $([int]($topShare * 100))% of traffic comes from $(($topPriv | ForEach-Object { $_.Key }) -join ', '); check what sits in front" }
+            elseif ($src.Lines -and $topShare -ge 0.95 -and $topPriv.Count -le 3 -and ($proxyCol -or $intHits.Count)) { "BEHIND PROXY? - $([int]($topShare * 100))% of traffic comes from $(($topPriv | ForEach-Object { $_.Key }) -join ', '); check what sits in front" }
             elseif ($src.Lines -and $span -ge 7 -and -not $logGaps.Count) { "NOT SEEN - only internal clients in $span days of logs: probably not reachable from the internet" }
             else { "UNKNOWN - $(if (-not $src.Lines) { 'no IIS log lines to read' } elseif ($span -lt 7) { "logs cover only $span day(s), too short to tell" } else { 'some sites do not log to W3C files' })" }
         $d.Add("Internet: $internet")
@@ -826,11 +838,17 @@ try {
     # --- Verdict
     # Internal-only sources are often the customer's own vulnerability scanner or a proxy hiding the real client: a possible
     # false positive, or lateral movement. Said in the status so nobody acts on it without checking the source.
-    $intNote = ' - ONLY INTERNAL SOURCES: own scanner or proxy? possible false positive'
-    $okSrc  = if ($ok -and -not @($ok | Where-Object { Test-PublicIp $_.IP }).Count) { $intNote } else { '' }
-    $hitSrc = if ($hits -and -not $ok -and -not @($hits | Where-Object { Test-PublicIp $_.IP }).Count) { $intNote } else { '' }
+    # A burst within a few hours looks like the customer's own scanner (a possible false positive); attacks spread over longer
+    # come from the internet through a proxy or NAT that hides the real source. Said in the status so nobody acts unchecked.
+    $intNote = ''
+    if ($hits -and -not @($hits | Where-Object { Test-PublicIp $_.IP }).Count) {
+        $burst = try { ([datetime]::ParseExact($hits[-1].Time, 'yyyy-MM-dd HH:mm:ss', $null) - [datetime]::ParseExact($hits[0].Time, 'yyyy-MM-dd HH:mm:ss', $null)).TotalHours -lt 6 } catch { $true }
+        $intNote = if ($burst) { ' - ONLY INTERNAL SOURCE, SHORT BURST: own scanner? possible false positive' } else { ' - VIA INTERNAL ADDRESS: a proxy or NAT hides the real attacker' }
+    }
+    $okSrc = $intNote; $hitSrc = $intNote
     $why = if ($ioc) { 'attacker files or activity found on the server' } elseif ($okCmd) { "attacker ran commands ($($okCmd.Count) requests)$okSrc" }
            elseif ($ok) { "attacker code ran, test payloads only, no commands seen$okSrc" }
+           elseif ($hdrCmd) { "$($hdrCmd.Count) attacks look like header commands that ran (HTTP 500 after 15+ s) - check EDR$hitSrc" }
            elseif ($compileAtHit) { "$($compileAtHit.Count) attacks reached compilation, cannot rule out that code ran - check EDR$hitSrc" }
            elseif ($err500 -and ($aspOther -or -not $aspCompile)) { "$($err500.Count) attacks got HTTP 500, cannot rule out that code ran - check EDR$hitSrc" }
            elseif ($err500) { "attacks failed (HTTP 500 compile errors), no sign that code ran$hitSrc" }

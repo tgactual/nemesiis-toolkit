@@ -21,7 +21,7 @@ Rename existing labels in NinjaOne to the ones below (the names stay, so scripts
 | Name | Label | Type | Content |
 |---|---|---|---|
 | `nemesiisStatus` | NemesIIS: verdict | Text | Urgency number, keywords and a plain-language reason, see Status values |
-| `nemesiisExploitCount` | NemesIIS: successful attacks | Integer | Attack requests that most likely ran code: an exploit-shaped request answered 200, or a header command (500, win32 1236, 15+ s) |
+| `nemesiisExploitCount` | NemesIIS: successful attacks | Integer | Attack requests that most likely ran code: an exploit-shaped request answered 200 |
 | `nemesiisAttemptCount` | NemesIIS: attack attempts | Integer | All exploit-shaped requests in the IIS logs, failed or not |
 | `nemesiisLastSeen` | NemesIIS: last attack (UTC) | Text | `<time> UTC (last successful attack)`, `<time> UTC (last attack attempt)` or `no attacks seen` |
 | `nemesiisKeyRotation` | NemesIIS: machine key action | Text | What to do about the machine keys and web.config secrets; the rotation writes its outcome here (see Machine key rotation) |
@@ -43,7 +43,8 @@ The number sorts the list by urgency; device groups filter on the capitals.
 | `3 NOT PATCHED - IIS installed, no attacks seen in the logs` | IIS installed and unpatched, no attempts seen. Says nothing about internet exposure: see `nemesiisInternet` | Patch |
 | `4 ATTACKED, PATCHED - attacks failed, no sign that code ran` | Attempts seen, no 200 and no host traces, server patched now. It may not have been patched when the attempts came | Rotate machineKey; watch |
 | `4 ATTACKED, PATCHED - N attacks got HTTP 500, cannot rule out that code ran - check EDR` | As above, with unexplained 500s | Check EDR at the 500 times before closing |
-| `... - ONLY INTERNAL SOURCES: own scanner or proxy? possible false positive` (on any attacked or compromised status) | Every exploit request came from a private address. Usually the customer's own vulnerability scanner, or a proxy or load balancer that hides the real client; it can also be an attacker already inside. The details list the addresses marked `[internal]` | Find out what the address is before acting: scanner = treat as a test; proxy = read its logs for the real client; unknown = treat as real |
+| `... - ONLY INTERNAL SOURCE, SHORT BURST: own scanner? possible false positive` | Every exploit request came from a private address within 6 hours: usually the customer's own vulnerability scanner, a possible false positive. The details mark the addresses `[internal]` | Find out what the address is before acting: scanner = a test; unknown = treat as real |
+| `... - VIA INTERNAL ADDRESS: a proxy or NAT hides the real attacker` | Every exploit request came from a private address, spread over more than 6 hours: internet attacks passed on by a proxy, load balancer or firewall NAT | Treat as real; the device in front has the real source addresses |
 | `... \| IIS2BLEED PATTERN` (suffix on any status) | A client got 404 on an 8.3 short name (`WEB~1.CON`) and then 206 Partial Content: IIS2Bleed (CVE-2026-145705) probing. web.config, with any explicit machineKey and connection strings, may have leaked | Check the Windows CU (`iisCveStatus`), rotate machineKey and web.config secrets |
 | `4 ATTACKED VIA PROXY - ...` (Linux) | Exploit requests passed the proxy, none answered 200 | Check that the backend is patched |
 | `OK PATCHED - fix installed, no attacks seen in the logs` | IIS patched, no attempts seen | None |
@@ -134,8 +135,9 @@ Extend `$iocPaths`, `$iocGlobs` and `$iocIPs` in `Detect-Nemesiis.ps1` as new ca
 - Huntress: `_vti_<6 hex>.aspx` webshells in `aspnet_client`, `system_web`, `Config`, `App_Start`; scheduled task
   `MicrosoftEdgeUpdateTask<4 hex>`; `%Startup%\MicrosoftEdgeUpdate.cmd`; Defender exclusion for `C:\ProgramData\netsvc`
 - Field Effect, from 2026-12-11: commands ride in `X-NT`, `X-C` or `X-Cmd` request headers, which IIS does not log. A
-  command that ran ends as a 500 with `sc-win32-status` 1236 after about 22 seconds; such requests count as successful
-  (`COMMAND-HEADER`). Needs the `time-taken` and `sc-win32-status` log fields (on by default).
+  command that ran ends as a 500 with `sc-win32-status` 1236 after about 22 seconds. A client that gives up looks the same,
+  so such requests are listed as `POSSIBLE HEADER COMMANDS` and the status says "look like header commands that ran -
+  check EDR"; they do not count as successful. Needs the `time-taken` and `sc-win32-status` log fields (on by default).
 - Huntress, Talos: `default_jsbg.ashx`, `lib_<rand>.aspx`, `svc_<6>.aspx`, `inject_memshell.aspx` and `nem_<8 hex>.txt` in
   web roots; a `.q7x` handler mapping in web.config; `nemesis_part_<n>.txt` in temp folders; `C:\ProgramData\pwsh.exe`,
   `ProgramData\WinHost`, `Public\ws.b64`, `Public\pot.ps1`, `Public\Music\6666.msi` and `sspicli.dll`; task `npp_<n>`;
@@ -148,7 +150,7 @@ Extend `$iocPaths`, `$iocGlobs` and `$iocIPs` in `Detect-Nemesiis.ps1` as new ca
 
 ## Limits
 
-- A success means HTTP 200 on an exploit-shaped request, or a header command (see IOCs). Status codes prove neither
+- A success means HTTP 200 on an exploit-shaped request. Status codes prove neither
   way: a 200 can come back without execution (Field Effect), and a 500 can
   follow code that already ran (Huntress), so unexplained 500s say `execution not ruled out`. A 500 that
   ASP.NET logged as a compile error is counted as not executed, since a failed compile leaves nothing to run.
@@ -197,11 +199,13 @@ verdict to `nemesiisInternet` and the `Internet:` line in the details. It counts
   ADFS), X-Forwarded-For style log columns, a public IP on a network adapter IIS is bound to, and live connections to IIS
   from public addresses. Azure's 168.63.129.16 probe address and CGNAT count as private.
 - `REACHABLE`: public clients from 5 or more /24 networks, or a live connection from a public address now.
-  `REACHABLE via proxy`: the same, seen in X-Forwarded-For.
+  `REACHABLE via proxy`: the same, seen in X-Forwarded-For, or exploit attempts arriving through an internal address
+  over 6 hours or more (a proxy, load balancer or NAT passing internet traffic on).
 - `LIKELY`: public clients from fewer than 5 /24 networks (VPN users or partners can cause this), or a public IP on an
   adapter IIS listens on, or public addresses in X-Forwarded-For only.
-- `BEHIND PROXY?`: no public client, and 95% of requests come from up to three private addresses. Check what is in front
-  and whether it forwards internet traffic.
+- `BEHIND PROXY?`: no public client, 95% of requests come from up to three private addresses, and either an
+  X-Forwarded-For column or exploit attempts from those addresses. Check what is in front. Internal servers with a few
+  internal users count as `NOT SEEN` instead.
 - `NOT SEEN`: only private clients in at least 7 days of logs. Strong evidence, not proof.
 - `UNKNOWN`: no readable log lines, less than 7 days of logs, or sites that log off, ETW-only, central binary or a
   non-W3C format.
