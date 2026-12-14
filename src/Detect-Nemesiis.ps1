@@ -29,7 +29,7 @@
       fixed481, fixed48, fixed47 (override the fixed System.Web.dll builds, e.g. 4.8.9366.0).
 #>
 $ErrorActionPreference = 'Stop'
-$version   = '1.11'
+$version   = '1.12'
 $daysBack  = if ($env:daysBack -match '^\d+$') { [int]$env:daysBack } else { 30 }
 $patchFld  = if ($env:patchStatusField) { $env:patchStatusField } else { 'iisCveStatus' }
 $since     = (Get-Date).AddDays(-$daysBack)
@@ -599,11 +599,12 @@ try {
     # PowerShell logs suspicious script blocks as 4104 warnings by default, so loaders show up even without logging policy.
     # This detector and other RMM scripts contain the same IOC strings and get logged too: skip every part of a script block
     # that names one of this toolkit's scripts or runs from the NinjaOne or toolkit folder (large blocks are split over several events).
+    # IIS2heal's scripts (axoncs) carry the same strings: its wrapper saves each step as %windir%\Temp\IISSecure\<step>.ps1.
     $sbEv = @(try { Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-PowerShell/Operational'; Id = 4104; Level = 3; StartTime = $attackStart } -ErrorAction Stop } catch { })
     $ipRx = ($iocIPs | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $sbParts = @($sbEv | ForEach-Object { $dt = Get-EventData $_; New-Object PSObject -Property @{ Id = "$($dt['ScriptBlockId'])"; Path = "$($dt['Path'])"; Text = "$($dt['ScriptBlockText'])"; Time = $_.TimeCreated } })
     $ownIds = @{}
-    $sbParts | Where-Object { $_.Text -match 'Detect-Nemesiis|Investigate-NemesiisHost|Rotate-IISMachineKey|Nemesiis-Tool|nemesiisDetails' -or $_.Path -match '(?i)NinjaRMMAgent|\\Dizparc-Nemesiis\\' } | ForEach-Object { $ownIds[$_.Id] = 1 }
+    $sbParts | Where-Object { $_.Text -match 'Detect-Nemesiis|Investigate-NemesiisHost|Rotate-IISMachineKey|Nemesiis-Tool|nemesiisDetails' -or $_.Path -match '(?i)NinjaRMMAgent|\\Dizparc-Nemesiis\\|\\Windows\\Temp\\IISSecure\\(FixNemesIIS|CheckBleed|FixBleed|CheckBypass|FixBypass|RotateKeys|Hunt)\.ps1$|\\(Secure-IISServer|Rotate-IISMachineKey|Find-IISCompromise)\.ps1$' } | ForEach-Object { $ownIds[$_.Id] = 1 }
     foreach ($sb in ($sbParts | Where-Object { -not $ownIds.ContainsKey($_.Id) })) {
         if ($sb.Text -match $ipRx -or $sb.Text -match $iocDomains -or $sb.Text -match 'EdgeComponentStaging|Invoke-ConPtyShell|AutoGenKeys|\[char\]47') {
             $first = (($sb.Text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' ') -replace '\s+', ' '

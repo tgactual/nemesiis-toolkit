@@ -153,7 +153,9 @@ Extend `$iocPaths`, `$iocGlobs` and `$iocIPs` in `Detect-Nemesiis.ps1` as new ca
   `runAllManagedModulesForAllRequests="true"` (closes the web.config route), and bugcheck 0x3B crashes (failed attempts).
   Microsoft does not list Server 2016 as affected.
 - PowerShell 4104 warnings are matched against attacker IPs, domains and loader strings. Script blocks that name this
-  detector or run from the NinjaOne agent's scripting folder are skipped, since they contain the same strings.
+  detector or run from the NinjaOne agent's scripting folder are skipped, since they contain the same strings. So are
+  IIS2heal's scripts (`Secure-IISServer.ps1`, `Rotate-IISMachineKey.ps1`, `Find-IISCompromise.ps1`, and the steps its
+  wrapper saves in `%windir%\Temp\IISSecure`), which otherwise show up as a false COMPROMISED verdict after a rotation.
 - In-memory payloads leave no process, file or 4688 event; a clean result is not proof. Security 4663 on the WinSxS page
   (Huntress, Field Effect) is the high-fidelity signal but needs a SACL set beforehand; this script does not set one.
 - The Windows script runs on PowerShell 2.0 (Server 2008 R2) and later.
