@@ -16,15 +16,17 @@ them to a role tab. Permissions: Automations Read/Write, Technician Read-only, A
 
 The name is what the scripts write to; the label is what technicians see in columns and reports.
 
+Rename existing labels in NinjaOne to the ones below (the names stay, so scripts, groups and reports keep working).
+
 | Name | Label | Type | Content |
 |---|---|---|---|
-| `nemesiisStatus` | NemesIIS: status | Text | Plain-language verdict, see below |
-| `nemesiisExploitCount` | NemesIIS: successful exploits | Integer | Exploit-shaped requests IIS answered with HTTP 200, plus header commands (500, win32 1236, 15+ s); attacker code most likely ran |
-| `nemesiisAttemptCount` | NemesIIS: exploit attempts | Integer | All exploit requests found in IIS logs |
-| `nemesiisLastSeen` | NemesIIS: last hit (UTC) | Text | Time of the last successful exploit, else the last attempt |
-| `nemesiisDetails` | NemesIIS: scan details | Multi-line | Evidence: OS, .NET and patch build, IIS, log stats, 200 and 500 requests, sources, ASP.NET events, IIS2Bleed pattern, explicit machineKey files, w3wp process history, attacker files, review leads |
-| `nemesiisKeyRotation` | Nemes IIS: Key Rotation | Text | Rotation advice from the detector; the rotation writes its outcome here (see Machine key rotation) |
-| `nemesiisInternet` | NemesIIS: internet | Text | Whether IIS is reachable from the internet, see Internet reachability. Optional: until the field exists the run only warns |
+| `nemesiisStatus` | NemesIIS: verdict | Text | Urgency number, keywords and a plain-language reason, see Status values |
+| `nemesiisExploitCount` | NemesIIS: successful attacks | Integer | Attack requests that most likely ran code: an exploit-shaped request answered 200, or a header command (500, win32 1236, 15+ s) |
+| `nemesiisAttemptCount` | NemesIIS: attack attempts | Integer | All exploit-shaped requests in the IIS logs, failed or not |
+| `nemesiisLastSeen` | NemesIIS: last attack (UTC) | Text | `<time> UTC (last successful attack)`, `<time> UTC (last attack attempt)` or `no attacks seen` |
+| `nemesiisKeyRotation` | NemesIIS: machine key action | Text | What to do about the machine keys and web.config secrets; the rotation writes its outcome here (see Machine key rotation) |
+| `nemesiisInternet` | NemesIIS: reachable from internet | Text | Whether IIS is reachable from the internet, see Internet reachability. Optional: until the field exists the run only warns |
+| `nemesiisDetails` | NemesIIS: scan details | Multi-line | Evidence: OS, .NET and patch build, IIS, internet reachability, log stats, attack sources (internet or internal), 200 and 500 requests, ASP.NET events, IIS2Bleed pattern, secrets in web.config, w3wp process history, attacker files, review leads |
 
 Limits that matter: Text 200 characters, Multi-line 10,000 (the scripts cut details at 9,900).
 
@@ -36,18 +38,24 @@ The number sorts the list by urgency; device groups filter on the capitals.
 |---|---|---|
 | `0 COMPROMISED, NOT PATCHED - ...` / `1 COMPROMISED, PATCHED - ...` | IIS answered an exploit request with 200, or attacker traces were found (files in `Windows\Temp`/`ProgramData`, `o_??????.txt` command output, compiled `aspnet_webadmin` page in `Temporary ASP.NET Files`, `_vti_<6 hex>.aspx` webshell in a web root, `MicrosoftEdgeUpdateTask<4 hex>` scheduled task, `MicrosoftEdgeUpdate.cmd` in a startup folder, Defender exclusion for `netsvc`/`EdgeComponentStaging`/`Windows\Temp`, process from `Windows\Temp`, shell or discovery command started by `w3wp` now or in Security 4688/Sysmon history, connection to a known attacker IP, encoded download command). `0` means the hole is still open | Incident: isolate, investigate, rebuild or clean, rotate machineKey and secrets |
 | `1 COMPROMISED BACKEND - ...` (Linux) | A proxy forwarded an exploit and the IIS server behind it answered 200 | Find the backend in the details, treat it as compromised |
-| `2 UNDER ATTACK, NOT PATCHED - no evidence of execution` | Exploit attempts seen, no 200 and no host traces, server unpatched | Patch today |
-| `2 UNDER ATTACK, NOT PATCHED - HTTP 500 on N attempts, execution not ruled out - check EDR` | As above, but exploit requests got 500 and ASP.NET events do not show they were compile errors. Injected code can run before the error | Patch today; check EDR for `w3wp` child processes at the 500 times in the details |
-| `3 NOT PATCHED - ...` | IIS running and unpatched, no attempts seen | Patch |
-| `4 ATTACKED, PATCHED - no evidence of execution` | Attempts seen, no 200 and no host traces, server patched now. It may not have been patched when the attempts came | Rotate machineKey; watch |
-| `4 ATTACKED, PATCHED - HTTP 500 on N attempts, execution not ruled out - check EDR` | As above, with unexplained 500s | Check EDR at the 500 times before closing |
+| `2 UNDER ATTACK, NOT PATCHED - attacks failed, no sign that code ran` | Exploit attempts seen, no 200 and no host traces, server unpatched | Patch today |
+| `2 UNDER ATTACK, NOT PATCHED - N attacks got HTTP 500, cannot rule out that code ran - check EDR` | As above, but exploit requests got 500 and ASP.NET events do not show they were compile errors. Injected code can run before the error | Patch today; check EDR for `w3wp` child processes at the 500 times in the details |
+| `3 NOT PATCHED - IIS installed, no attacks seen in the logs` | IIS installed and unpatched, no attempts seen. Says nothing about internet exposure: see `nemesiisInternet` | Patch |
+| `4 ATTACKED, PATCHED - attacks failed, no sign that code ran` | Attempts seen, no 200 and no host traces, server patched now. It may not have been patched when the attempts came | Rotate machineKey; watch |
+| `4 ATTACKED, PATCHED - N attacks got HTTP 500, cannot rule out that code ran - check EDR` | As above, with unexplained 500s | Check EDR at the 500 times before closing |
+| `... - ONLY INTERNAL SOURCES: own scanner or proxy? possible false positive` (on any attacked or compromised status) | Every exploit request came from a private address. Usually the customer's own vulnerability scanner, or a proxy or load balancer that hides the real client; it can also be an attacker already inside. The details list the addresses marked `[internal]` | Find out what the address is before acting: scanner = treat as a test; proxy = read its logs for the real client; unknown = treat as real |
 | `... \| IIS2BLEED PATTERN` (suffix on any status) | A client got 404 on an 8.3 short name (`WEB~1.CON`) and then 206 Partial Content: IIS2Bleed (CVE-2026-145705) probing. web.config, with any explicit machineKey and connection strings, may have leaked | Check the Windows CU (`iisCveStatus`), rotate machineKey and web.config secrets |
 | `4 ATTACKED VIA PROXY - ...` (Linux) | Exploit requests passed the proxy, none answered 200 | Check that the backend is patched |
-| `OK PATCHED - ...` | IIS patched, no attempts seen | None |
-| `OK NO IIS - not affected` | No IIS (Linux: no exploit traffic) | None |
-| `SCAN FAILED - see details field` | The script crashed; the error is in the details field | Fix and rerun |
+| `OK PATCHED - fix installed, no attacks seen in the logs` | IIS patched, no attempts seen | None |
+| `OK NO IIS - IIS is not installed, not affected` | No IIS (Linux: no exploit traffic) | None |
+| `SCAN FAILED - the scan stopped with an error, see scan details` | The script crashed; the error is in the details field | Fix and rerun |
 
-A status can carry a patch qualifier: `(patched on disk, restart needed)`, `(patch state unknown)` or `(no fix for this OS)`
+COMPROMISED reasons: `attacker files or activity found on the server`, `attacker ran commands (N requests)`, or
+`attacker code ran, test payloads only, no commands seen`. Status values are cut at 190 characters; the details hold
+the full evidence.
+
+A status can carry a patch qualifier: `(fix installed, restart needed)`, `(patch state unknown)` or
+`(no fix exists for this Windows version)`
 (Server 2008 R2, 2012, 2012 R2: Microsoft lists no fix, so isolate or retire them).
 
 Unpatched means either of:
@@ -201,19 +209,20 @@ verdict to `nemesiisInternet` and the `Internet:` line in the details. It counts
 
 ## Machine key rotation
 
-Detect-Nemesiis 1.10 writes its advice to the Text field `nemesiisKeyRotation` (also the third line of the details):
+Detect-Nemesiis writes its advice to the Text field `nemesiisKeyRotation` (also a line near the top of the details). The
+leading keyword is what to filter on:
 
-| Advice | When |
+| Value | Means |
 |---|---|
-| `ROTATE ALL - code ran ...` | status COMPROMISED: machine keys, web.config passwords and other secrets, and every secret the app pool could read; consider a rebuild |
-| `ROTATE - IIS2Bleed leak ...` | IIS2Bleed pattern in the logs: machine keys, web.config passwords and other secrets |
-| `ROTATE - attacked ...` | exploit attempts or ASP.NET exploit events, no evidence that code ran |
-| `ROTATE MANUAL (...) - ...` / `ROTATE ALL MANUAL (...) - ...` | any ROTATE where a machineKey is written into web.config: check whether other servers share it (web farm) before rotating |
-| `OPTIONAL - no attempts seen ...` | explicit keys or passwords in web.config, no attempts (CISA rotates on every internet-facing server) |
-| `NOT NEEDED ...` / `n/a ...` | no attempts and nothing in web.config, or no IIS |
-| `PATCH FIRST (...), then ...` | any of the above while the NemesIIS fix isn't in effect: rotating now doesn't hold |
-| `NO FIX FOR THIS OS ...` | 2008 R2, 2012, 2012 R2: isolate or retire |
-| `DONE <time>Z ...` | rotated (registry marker), and no HTTP 200 exploit since |
+| `ROTATE ALL - code ran: change machine keys, N password(s) + N other secret(s) in web.config, all app pool secrets; consider rebuild` | status COMPROMISED: change everything the attacker could read |
+| `ROTATE - web.config may have leaked: change machine keys and ...` | IIS2Bleed pattern in the logs |
+| `ROTATE - attacked: change the machine keys (...)` | exploit attempts or ASP.NET exploit events, no evidence that code ran |
+| `ROTATE MANUAL (key written in web.config: check for a web farm first) - ...` / `ROTATE ALL MANUAL (...)` | any ROTATE where a machineKey is written into web.config: other servers may share it |
+| `OPTIONAL - not attacked; advised if internet-facing (CISA): ...` | keys or secrets in web.config, no attempts |
+| `NOT NEEDED - not attacked, and no keys, passwords or secrets in web.config` / `n/a - IIS is not installed, nothing to rotate` | nothing to do |
+| `PATCH FIRST (fix missing \| restart to finish the fix \| patch state unknown), then ...` | any of the above while the NemesIIS fix isn't in effect: a key rotated now can be read again |
+| `NO FIX FOR THIS OS - isolate or retire the server, then ...` | 2008 R2, 2012, 2012 R2 |
+| `DONE - keys rotated <time> UTC, no successful attack since (was: ...)` | rotated (registry marker), and no successful exploit since |
 
 For a person on the server, use the interactive toolkit (see the main README): it adds the web farm check, the site
 check and the rollback menu. `src/Rotate-IISMachineKey.ps1` also runs on its own from NinjaOne, on each server

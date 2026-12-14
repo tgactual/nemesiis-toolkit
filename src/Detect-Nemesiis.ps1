@@ -11,7 +11,7 @@
       nemesiisStatus        Text      see Get-StatusText; the leading number sorts by urgency, the capitals are what groups filter on
       nemesiisExploitCount  Integer   exploit requests that most likely ran code (200 on an exploit-shaped request, or a header command)
       nemesiisAttemptCount  Integer   exploit requests seen in total
-      nemesiisLastSeen      Text      UTC time of last successful exploit, else last attempt
+      nemesiisLastSeen      Text      '<time> UTC (last successful attack)', '<time> UTC (last attack attempt)' or 'no attacks seen'
       nemesiisDetails       Multi-line evidence summary; the first line says what changed since the previous run
       nemesiisKeyRotation   Text      machine key advice for the rotation tool (ROTATE, ROTATE ALL, OPTIONAL, NOT NEEDED, DONE)
       nemesiisInternet      Text      REACHABLE / LIKELY / BEHIND PROXY? / NOT SEEN / UNKNOWN, from logs, adapters and live connections
@@ -140,18 +140,19 @@ function Get-FixedBuild([version]$v) {
     elseif ($v.Major -eq 4 -and $v.Minor -eq 8) { $fixed48 } else { $fixed47 }
 }
 
-# Status text. 0/1 = attacker code ran; the patch qualifier tells whether the hole is still open.
+# Status text: number (sorts by urgency) and capitals first, which groups filter on, then what it means in plain words.
+# 0/1 = attacker code ran; the patch qualifier tells whether the hole is still open.
 function Get-StatusText([string]$Kind, [string]$Patch, [string]$Why) {
-    $q = switch ($Patch) { 'RESTART NEEDED' { ' (patched on disk, restart needed)' } 'UNKNOWN' { ' (patch state unknown)' } 'NO FIX' { ' (no fix for this OS)' } default { '' } }
+    $q = switch ($Patch) { 'RESTART NEEDED' { ' (fix installed, restart needed)' } 'UNKNOWN' { ' (patch state unknown)' } 'NO FIX' { ' (no fix exists for this Windows version)' } default { '' } }
     switch ($Kind) {
         'CompromisedOpen'   { "0 COMPROMISED, NOT PATCHED$q - $Why" }
         'CompromisedClosed' { "1 COMPROMISED, PATCHED - $Why" }
         'AttackedUnpatched' { "2 UNDER ATTACK, NOT PATCHED$q - $Why" }
-        'Unpatched'         { "3 NOT PATCHED$q - IIS exposed, no attempts seen" }
+        'Unpatched'         { "3 NOT PATCHED$q - IIS installed, no attacks seen in the logs" }
         'AttackedPatched'   { "4 ATTACKED, PATCHED - $Why" }
-        'Patched'           { 'OK PATCHED - IIS patched, no attempts seen' }
-        'NoIis'             { 'OK NO IIS - not affected' }
-        'Failed'            { 'SCAN FAILED - see details field' }
+        'Patched'           { 'OK PATCHED - fix installed, no attacks seen in the logs' }
+        'NoIis'             { 'OK NO IIS - IIS is not installed, not affected' }
+        'Failed'            { 'SCAN FAILED - the scan stopped with an error, see scan details' }
     }
 }
 
@@ -501,8 +502,7 @@ try {
         $byKind = ($ok | Group-Object Kind | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
         $d.Add("SUCCESSFUL (HTTP 200, or a 500 after 15+ s with win32 1236 = header command; code most likely ran): $($ok.Count) [$byKind]")
         $ok | Sort-Object Time | Select-Object -Last 15 | ForEach-Object { $d.Add("  $($_.Time) UTC  $($_.IP)$(if (-not (Test-PublicIp $_.IP)) { ' (private)' })  $($_.Kind)  $($_.File)") }
-        # Internal sources are often the customer's own vulnerability scanner or a proxy hiding the real client
-        if (-not @($ok | Where-Object { Test-PublicIp $_.IP }).Count) { $d.Add('  all from private addresses: an internal scanner, or a proxy in front (check its logs for the real client)') }
+        if (-not @($ok | Where-Object { Test-PublicIp $_.IP }).Count) { $d.Add('  ALL FROM INTERNAL ADDRESSES: the own vulnerability scanner (possible false positive), a proxy in front (its logs show the real client), or lateral movement') }
     }
     if ($scan) { $d.Add("Known checker/PoC user agents: $($scan.Count) request(s), $(@($scan | Where-Object { $_.Status -eq '200' }).Count) answered 200 (testing, not counted as exploits)") }
     if ($weak200) { $d.Add("HTTP 200 on requests with only an odd quote or '...' segment: $($weak200.Count) (not counted as exploits; no WinSxS or webadmin target)") }
@@ -511,7 +511,11 @@ try {
         $d.Add("HTTP 500 on exploit requests: $($err500.Count) (reached ASP.NET; compare these times with EDR)")
         $err500 | Select-Object -Last 10 | ForEach-Object { $d.Add("  $($_.Time) UTC  $($_.IP)  $($_.Kind)  $($_.File)") }
     }
-    if ($hits) { $d.Add('Top sources: ' + (($hits | Group-Object IP | Sort-Object Count -Descending | Select-Object -First 8 | ForEach-Object { "$($_.Name)($($_.Count))" }) -join ' ')) }
+    if ($hits) {
+        $pubN = @($hits | Where-Object { Test-PublicIp $_.IP }).Count
+        $d.Add("Attack sources: $pubN request(s) from internet addresses, $($hits.Count - $pubN) from internal addresses$(if (-not $pubN) { ' (ALL INTERNAL: own scanner or proxy? possible false positive)' })")
+        $d.Add('Top sources: ' + (($hits | Group-Object IP | Sort-Object Count -Descending | Select-Object -First 8 | ForEach-Object { "$($_.Name)$(if (-not (Test-PublicIp $_.Name)) { '[internal]' })($($_.Count))" }) -join ' '))
+    }
 
     # --- ASP.NET errors that mention the exploit path (catches attempts when logs rolled or logging is off)
     # Get-WinEvent throws "The parameter is incorrect" past -ErrorAction when the ASP.NET provider is not registered
@@ -677,14 +681,14 @@ try {
         $topShare = if ($src.Lines) { (($topPriv | Measure-Object Value -Sum).Sum) / $src.Lines } else { 0 }
         $proxyCol = @($src.Xff.Keys).Count -gt 0
         $internet =
-            if ($pub.Count -ge 5 -or $livePub24.Count) { "REACHABLE - public clients from $($pub.Count) /24 network(s)$(if ($livePub.Count) { ", $($livePub.Count) live connection(s) now" })$(if ($src.Last) { ", last $($src.Last) UTC" })" }
-            elseif ($xff.Count -ge 5) { "REACHABLE via proxy - X-Forwarded-For shows public clients from $($xff.Count) /24 network(s)" }
-            elseif ($pub.Count) { "LIKELY - public clients from $($pub.Count) /24 network(s) only (VPN or partner access?)" }
-            elseif ($nicBound.Count) { "LIKELY - public IP on a network adapter and IIS bound to it; no public clients in logs" }
-            elseif ($xff.Count) { "LIKELY via proxy - X-Forwarded-For shows public clients from $($xff.Count) /24 network(s)" }
-            elseif ($src.Lines -and $topShare -ge 0.95 -and $topPriv.Count -le 3) { "BEHIND PROXY? - $([int]($topShare * 100))% of requests from $(($topPriv | ForEach-Object { $_.Key }) -join ', '); check what is in front" }
-            elseif ($src.Lines -and $span -ge 7 -and -not $logGaps.Count) { "NOT SEEN - only private clients in $span days of logs" }
-            else { "UNKNOWN - $(if (-not $src.Lines) { 'no readable site log lines' } elseif ($span -lt 7) { "logs cover only $span day(s)" } else { 'some sites not logged to W3C files' })" }
+            if ($pub.Count -ge 5 -or $livePub24.Count) { "REACHABLE - internet clients from $($pub.Count) networks in the logs$(if ($livePub.Count) { ", $($livePub.Count) connected now" })$(if ($src.Last) { ", last $($src.Last) UTC" })" }
+            elseif ($xff.Count -ge 5) { "REACHABLE via proxy - the proxy in front forwards internet clients from $($xff.Count) networks" }
+            elseif ($pub.Count) { "LIKELY - internet clients from only $($pub.Count) network(s): VPN users or partners, or a narrow firewall opening" }
+            elseif ($nicBound.Count) { "LIKELY - public IP on the server itself with IIS listening on it, but no internet clients in the logs" }
+            elseif ($xff.Count) { "LIKELY via proxy - the proxy in front forwards internet clients from $($xff.Count) network(s)" }
+            elseif ($src.Lines -and $topShare -ge 0.95 -and $topPriv.Count -le 3) { "BEHIND PROXY? - $([int]($topShare * 100))% of traffic comes from $(($topPriv | ForEach-Object { $_.Key }) -join ', '); check what sits in front" }
+            elseif ($src.Lines -and $span -ge 7 -and -not $logGaps.Count) { "NOT SEEN - only internal clients in $span days of logs: probably not reachable from the internet" }
+            else { "UNKNOWN - $(if (-not $src.Lines) { 'no IIS log lines to read' } elseif ($span -lt 7) { "logs cover only $span day(s), too short to tell" } else { 'some sites do not log to W3C files' })" }
         $d.Add("Internet: $internet")
         $d.Add("  site logs: $($src.Lines) requests over $span day(s), public sources $(@($src.Public.Keys).Count) in $(@($src.Public.Keys | ForEach-Object { Get-Net24 $_ } | Sort-Object -Unique).Count) /24, private sources $(@($src.Private.Keys).Count)$(if ($src.Cut) { ' (stopped early)' })" +
                " | HTTPERR public sources $(@($esrc.Public.Keys).Count) | NIC public IP $(if ($nicPub.Count) { "yes$(if ($nicBound.Count) { ', IIS bound' })" } else { 'no' })" +
@@ -820,13 +824,17 @@ try {
     if ($review.Count) { $d.Add('REVIEW (leads, not proof):'); $review | ForEach-Object { $d.Add("  $_") } }
 
     # --- Verdict
-    $okSrc = if ($ok -and -not @($ok | Where-Object { Test-PublicIp $_.IP }).Count) { ' from internal address' } else { '' }
-    $why = if ($ioc) { 'attacker files or activity on host' } elseif ($okCmd) { "commands executed ($($okCmd.Count))$okSrc" }
-           elseif ($ok) { "code executed, probes only$okSrc" }
-           elseif ($compileAtHit) { "compiler ran at $($compileAtHit.Count) exploit times, execution not ruled out - check EDR" }
-           elseif ($err500 -and ($aspOther -or -not $aspCompile)) { "HTTP 500 on $($err500.Count) attempts, execution not ruled out - check EDR" }
-           elseif ($err500) { 'no evidence of execution (500s were compile errors)' }
-           else { 'no evidence of execution' }
+    # Internal-only sources are often the customer's own vulnerability scanner or a proxy hiding the real client: a possible
+    # false positive, or lateral movement. Said in the status so nobody acts on it without checking the source.
+    $intNote = ' - ONLY INTERNAL SOURCES: own scanner or proxy? possible false positive'
+    $okSrc  = if ($ok -and -not @($ok | Where-Object { Test-PublicIp $_.IP }).Count) { $intNote } else { '' }
+    $hitSrc = if ($hits -and -not $ok -and -not @($hits | Where-Object { Test-PublicIp $_.IP }).Count) { $intNote } else { '' }
+    $why = if ($ioc) { 'attacker files or activity found on the server' } elseif ($okCmd) { "attacker ran commands ($($okCmd.Count) requests)$okSrc" }
+           elseif ($ok) { "attacker code ran, test payloads only, no commands seen$okSrc" }
+           elseif ($compileAtHit) { "$($compileAtHit.Count) attacks reached compilation, cannot rule out that code ran - check EDR$hitSrc" }
+           elseif ($err500 -and ($aspOther -or -not $aspCompile)) { "$($err500.Count) attacks got HTTP 500, cannot rule out that code ran - check EDR$hitSrc" }
+           elseif ($err500) { "attacks failed (HTTP 500 compile errors), no sign that code ran$hitSrc" }
+           else { "attacks failed, no sign that code ran$hitSrc" }
     $kind =
         if ($ok -or $ioc)                    { if ($vulnerable) { 'CompromisedOpen' } else { 'CompromisedClosed' } }
         elseif (($hits -or $aspEv) -and $vulnerable) { 'AttackedUnpatched' }
@@ -837,6 +845,8 @@ try {
     $status = Get-StatusText $kind $patchState $why
     # Suffix rather than a new number, so existing groups and conditions keep matching
     if ($bleed) { $status += ' | IIS2BLEED PATTERN' }
+    # Text fields hold under 200 characters; the full reasoning is in the details
+    if ($status.Length -gt 190) { $status = $status.Substring(0, 187) + '...' }
     $last = if ($ok) { ($ok | Sort-Object Time)[-1].Time } elseif ($hits) { $hits[-1].Time } else { '' }
 
     # --- Machine key advice for Rotate-IISMachineKey.ps1, which only acts on ROTATE. Its marker is local time.
@@ -844,22 +854,22 @@ try {
     $rk = Get-ItemProperty 'HKLM:\SOFTWARE\Axon\IISKeyRotate' -ErrorAction SilentlyContinue
     if ($rk.RotatedAt) { try { $rotatedUtc = ([datetime]::ParseExact($rk.RotatedAt, 'yyyy-MM-dd HH:mm', $null)).ToUniversalTime().ToString('yyyy-MM-dd HH:mm') } catch { } }
     $cfgSecrets = "$pwConn password(s) + $($otherSecret.Count) other secret(s) in web.config"
-    $secrets = "$(if ($explicitKey.Count) { "$($explicitKey.Count) explicit key(s)" } else { 'auto-generated keys' }), $cfgSecrets"
+    $secrets = "$(if ($explicitKey.Count) { "key written in $($explicitKey.Count) config file(s)" } else { 'auto-generated keys' }), $cfgSecrets"
     $keyAdvice =
-        if (-not $w3) { 'n/a - IIS not installed' }
-        elseif ($kind -like 'Compromised*') { "ROTATE ALL - code ran: machine keys, $cfgSecrets and every secret the app pool could read; consider rebuild" }
-        elseif ($bleed) { "ROTATE - IIS2Bleed leak: machine keys + $cfgSecrets" }
-        elseif ($kind -like 'Attacked*') { "ROTATE - attacked: machine keys ($secrets)" }
-        elseif ($explicitKey.Count -or $pwConn -or $otherSecret.Count) { "OPTIONAL - no attempts seen; $secrets (CISA: rotate on internet-facing servers)" }
-        else { 'NOT NEEDED - no attempts seen, no keys, passwords or other secrets in web.config' }
+        if (-not $w3) { 'n/a - IIS is not installed, nothing to rotate' }
+        elseif ($kind -like 'Compromised*') { "ROTATE ALL - code ran: change machine keys, $cfgSecrets, all app pool secrets; consider rebuild" }
+        elseif ($bleed) { "ROTATE - web.config may have leaked: change machine keys and $cfgSecrets" }
+        elseif ($kind -like 'Attacked*') { "ROTATE - attacked: change the machine keys ($secrets)" }
+        elseif ($explicitKey.Count -or $pwConn -or $otherSecret.Count) { "OPTIONAL - not attacked; advised if internet-facing (CISA): $secrets" }
+        else { 'NOT NEEDED - not attacked, and no keys, passwords or secrets in web.config' }
     # A key written into web.config may be shared by a web farm, so a person checks before Rotate-IISMachineKey runs
-    if ($explicitKey.Count -and $keyAdvice -match '^ROTATE') { $keyAdvice = $keyAdvice -replace '^(ROTATE( ALL)?) - ', '$1 MANUAL (key in web.config: check for web farm) - ' }
+    if ($explicitKey.Count -and $keyAdvice -match '^ROTATE') { $keyAdvice = $keyAdvice -replace '^(ROTATE( ALL)?) - ', '$1 MANUAL (key written in web.config: check for a web farm first) - ' }
     # A key rotated while the hole is open can be read again, so the patch comes first
     if ($keyAdvice -match '^(ROTATE|OPTIONAL)') {
-        if ($patchState -eq 'NO FIX') { $keyAdvice = "NO FIX FOR THIS OS - isolate or retire, then $keyAdvice" }
-        elseif ($vulnerable) { $keyAdvice = "PATCH FIRST ($patchState), then $keyAdvice" }
+        if ($patchState -eq 'NO FIX') { $keyAdvice = "NO FIX FOR THIS OS - isolate or retire the server, then $keyAdvice" }
+        elseif ($vulnerable) { $keyAdvice = "PATCH FIRST ($(switch ($patchState) { 'RESTART NEEDED' { 'restart to finish the fix' } 'UNKNOWN' { 'patch state unknown' } default { 'fix missing' } })), then $keyAdvice" }
         elseif ($rotatedUtc -and -not ($ok | Where-Object { $_.Time -gt $rotatedUtc })) {
-            $keyAdvice = "DONE ${rotatedUtc}Z (no successful exploit since) - was: $keyAdvice"
+            $keyAdvice = "DONE - keys rotated $rotatedUtc UTC, no successful attack since (was: $keyAdvice)"
         }
     }
     # Ninja Text fields take under 200 characters; reports have failed on values at that limit
@@ -883,7 +893,7 @@ try {
     Set-Field nemesiisStatus $status
     Set-Field nemesiisExploitCount $ok.Count
     Set-Field nemesiisAttemptCount $hits.Count
-    Set-Field nemesiisLastSeen $(if ($last) { "$last UTC" } else { '-' })
+    Set-Field nemesiisLastSeen $(if ($ok) { "$last UTC (last successful attack)" } elseif ($last) { "$last UTC (last attack attempt)" } else { 'no attacks seen' })
     Set-Field nemesiisKeyRotation $keyAdvice
     if ($internet) { Set-Field nemesiisInternet $(if ($internet.Length -gt 150) { $internet.Substring(0, 147) + '...' } else { $internet }) -Optional }
     $text = $d -join "`n"
