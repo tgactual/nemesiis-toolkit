@@ -9,16 +9,23 @@
     (new successful exploits, new attempts, status changes such as NOT PATCHED -> PATCHED).
     Writes these global custom fields (Automations: Read/Write):
       nemesiisStatus        Text      see Get-StatusText; the leading number sorts by urgency, the capitals are what groups filter on
-      nemesiisExploitCount  Integer   exploit requests answered 200 (attacker code most likely ran)
+      nemesiisExploitCount  Integer   exploit requests that most likely ran code (200 on an exploit-shaped request, or a header command)
       nemesiisAttemptCount  Integer   exploit requests seen in total
       nemesiisLastSeen      Text      UTC time of last successful exploit, else last attempt
       nemesiisDetails       Multi-line evidence summary; the first line says what changed since the previous run
+      nemesiisKeyRotation   Text      machine key advice for the rotation tool (ROTATE, ROTATE ALL, OPTIONAL, NOT NEEDED, DONE)
+      nemesiisInternet      Text      REACHABLE / LIKELY / BEHIND PROXY? / NOT SEEN / UNKNOWN, from logs, adapters and live connections
+                                      (optional: the run does not fail while the field is missing)
     A failed run keeps a COMPROMISED or NOT PATCHED status from the previous run.
     Status codes other than 200 do not prove an attempt failed: a 500 can follow code that already ran, so attacked servers
     with 500s say "execution not ruled out" unless ASP.NET events show the 500s were compile errors.
     An ASP.NET event showing a WinSxS page ran, or a compiler started by w3wp at an exploit time, also overrides the status code.
-    Requests match on shape, not only on aspnet_webadmin: any WinSxS page, Unicode quotes and line separators, VB directives,
-    3+ dot path segments.
+    Requests match on shape, not only on aspnet_webadmin: any WinSxS page, the logged /:",1) stem, Unicode quotes and line
+    separators, VB directives, 3+ dot path segments. A 200 counts as an exploit only on an exploit-shaped request (WinSxS or
+    webadmin target, VB directive, or a "..." traversal with an odd quote); a 500 with win32 status 1236 after 15+ s counts as
+    a command sent in a request header. Known checker/PoC user agents are reported but not counted as exploits.
+    Internet reachability is weighed from public client IPs in the site and HTTPERR logs (IIS binding ports only), a public IP
+    on an adapter IIS is bound to, live connections and X-Forwarded-For columns; client IPs are counted, never written out.
     Also reported, without changing the verdict: the IIS2Bleed log pattern and exposure (CVE-2026-145705), web.config files
     with an explicit machineKey (rotation targets), compatibility switches that weaken the patch, machine-key reads by w3wp
     children, HTTPERR rejects, and leads to review (new pages, tasks, startup files, Defender detections, DNS names).
@@ -29,7 +36,7 @@
       fixed481, fixed48, fixed47 (override the fixed System.Web.dll builds, e.g. 4.8.9366.0).
 #>
 $ErrorActionPreference = 'Stop'
-$version   = '1.12'
+$version   = '1.13'
 $daysBack  = if ($env:daysBack -match '^\d+$') { [int]$env:daysBack } else { 30 }
 $patchFld  = if ($env:patchStatusField) { $env:patchStatusField } else { 'iisCveStatus' }
 $since     = (Get-Date).AddDays(-$daysBack)
@@ -44,26 +51,33 @@ $fixed20ByOs = @{ 14393 = 8990; 17763 = 9077; 20348 = 9192; 26100 = 9192 }
 
 # Censys found 55-65 usable WinSxS pages per OS, so aspnet_webadmin is only the public PoC's target. Match the request shape too:
 # Unicode quotes/line separators (encoded or, since IIS logs decoded UTF-8, literal), VB compiler directives, 3+ dot segments.
-$exploitRegex = '(?i)aspnet_webadmin|WebAdminFiles|NEMESIIS|WinSxS|Shared(\+|%20| )Sub(\+|%20| )New|%23(ExternalSource|If|Const)\b|' +
+$exploitRegex = '(?i)aspnet_webadmin|WebAdminFiles|NEMESIIS|WinSxS|Shared(\+|%20| )Sub(\+|%20| )New|(%23|#)(ExternalSource|If|Const)\b|Sub(\+|%20| )R\(__ctrl\)| /:\\?",1\)|' +
                 '%E2%80%(9C|9D|A8|A9)|%EF%BC%82|%u(201C|201D|2028|2029|FF02)|[\u201C\u201D\u2028\u2029\uFF02]|/\.{3,}/'
 # Generic traversal scanners also send 3+ dot segments and odd quotes. Before the disclosure only these specific markers count.
-$strongRegex = '(?i)aspnet_webadmin|WebAdminFiles|NEMESIIS|WinSxS|Shared(\+|%20| )Sub(\+|%20| )New|%23(ExternalSource|If|Const)\b'
+# Huntress, Field Effect: IIS logs the stem as /:",1)... (cookieless /(X(A))/ segment stripped, spaces as +)
+$strongRegex = '(?i)aspnet_webadmin|WebAdminFiles|NEMESIIS|WinSxS|Shared(\+|%20| )Sub(\+|%20| )New|(%23|#)(ExternalSource|If|Const)\b|Sub(\+|%20| )R\(__ctrl\)| /:\\?",1\)'
+# Public checkers and PoCs announce themselves (Previdian, TrustedSec): testing, not an attack
+$scannerUa = '(?i)nemesiis-cve-2026-142748-poc|Nemesiis-Auditor|exposure-check'
+# Odd quotes and VB directives are the injection itself; together with a 3+ dot traversal they make a request exploit-shaped
+$shapeRegex = '(?i)%E2%80%(9C|9D|A8|A9)|%EF%BC%82|%u(201C|201D|2028|2029|FF02)|[\u201C\u201D\u2028\u2029\uFF02]|%23(ExternalSource|If|Const)\b'
 # Injected code that starts processes or shells, as opposed to probes that only echo a marker, machine name or identity.
 $commandPattern = '(?i)WScript|CreateObject|Shell\.Application|\.Exec\b|Exec\(|Process\.Start|ProcessStartInfo|cmd\.exe|cmd\s*/c|powershell|X-Cmd'
-# Host IOCs: VAKUUMSRV02 (inst.bat) plus public reporting (Huntress, Field Effect, Acronis, Rapid7): drops, GodPotato, miners, loaders.
+# Host IOCs: our first confirmed case (inst.bat) plus public reporting (Huntress, Field Effect, Acronis, Rapid7): drops, GodPotato, miners, loaders.
 $iocPaths = "$env:windir\Temp\EdgeComponentStaging", "$env:windir\Temp\inst.bat", "$env:windir\Temp\gp.exe",
             "$env:windir\Temp\svchost.exe", "$env:windir\Temp\nm-helper.exe", "$env:ProgramData\netsvc",
             "$env:windir\Temp\nw.exe", "$env:windir\Temp\svc.exe", "$env:windir\Temp\winsvc.exe", "$env:windir\Temp\s.b64",
-            "$env:ProgramData\winsvc.exe", "$env:ProgramData\b\wx.exe", "$env:PUBLIC\AGHelper_x64.exe"
+            "$env:ProgramData\winsvc.exe", "$env:ProgramData\b\wx.exe", "$env:PUBLIC\AGHelper_x64.exe",
+            "$env:ProgramData\pwsh.exe", "$env:ProgramData\WinHost", "$env:PUBLIC\ws.b64", "$env:PUBLIC\pot.ps1",
+            "$env:PUBLIC\Music\6666.msi", "$env:PUBLIC\Music\sspicli.dll"
 # Searched in every temp folder an app pool can use (Windows\Temp, each profile, NetworkService/LocalService)
-$tempIocName  = '^(o_[a-z0-9]{6}\.txt|nmx_[0-9a-f]{8}\.txt|svchost\.exe_\d+\.b64|s\.b64|p\.ps1|biont_status\.log|hwa_status\.log|nms\d+\.txt|ps_[0-9a-f]{8}\.dat|config_oegzvp\.tmp)$'
+$tempIocName  = '^(o_[a-z0-9]{6}\.txt|nmx_[0-9a-f]{8}\.txt|svchost\.exe_\d+\.b64|s\.b64|biont_status\.log|hwa_status\.log|nms\d+\.txt|ps_[0-9a-f]{8}\.dat|config_oegzvp\.tmp|nem_[0-9a-f]{8}\.txt|nemesis_part_\d+\.txt)$'
 $iocIPs   = '45.86.68.64', '68.164.5.179', '129.226.91.205', '38.102.85.181', '45.39.198.18', '179.43.175.22',
             '157.254.222.237', '206.189.117.150', '103.47.145.180', '70.34.214.250', '2.24.107.137', '185.213.154.167',
             '149.104.111.71', '45.248.9.172', '23.166.88.6', '38.114.120.119', '132.243.175.158', '134.255.225.217',
             '38.242.137.130', '180.71.194.241', '179.43.140.215', '38.33.137.165', '144.31.6.10', '2.57.122.129',
             '198.200.58.21', '38.76.210.37', '172.245.80.44', '5.253.57.10'
 # Specific attacker infrastructure is an IOC; free wildcard-DNS and paste services are only leads
-$iocDomains    = '(?i)moneroocean|888317\.xyz|f1push-eino|infraestrutura-dab|coral-86\.eu\.org|greedycat\.oss|kaquanhao\.oss|un\.info\.np'
+$iocDomains    = '(?i)moneroocean|888317\.xyz|f1push-eino|infraestrutura-dab|coral-86\.eu\.org|greedycat\.oss|kaquanhao\.oss|un\.info\.np|nemesis-relay\.|downlsrv\.com'
 $reviewDomains = '(?i)\.nip\.io$|\.sslip\.io$|filebin\.net'
 # SHA-256 of published samples (Field Effect, Huntress, Rapid7); files in temp and ProgramData written since $attackStart are hashed
 $iocHashes = '92e0ef107b8f1091b57d552075417d246cb2ece5abef48c85da58d63c4bb7bbd', 'f004643fe2538eae4051661e0a567498d46c81c934bf0e0a8ea2ed454e39cc41',
@@ -78,8 +92,9 @@ $iocHashes = '92e0ef107b8f1091b57d552075417d246cb2ece5abef48c85da58d63c4bb7bbd',
              '30f1d6969e87afd2412be26dcd1bf2327345a76f718c40bddd5691f6123d28a2', '29034afdc04c9ba19b0c14c4f62ac3adecebd161366f4dcb511f170b47bc4faa',
              '49802358d111c1e28a9919f50cc3e42f146381ec27bf3135c32035866ff3f377'
 # Webshells: Huntress _vti_<6 hex>.aspx in writable subfolders, Field Effect w<8 hex>.aspx in the web root; zz_probe.txt is their write test
-$webRootIocName = '^(_vti_[0-9a-f]{6}\.aspx|w[0-9a-f]{8}\.aspx|zz_probe\.txt|o_[a-z0-9]{6}\.txt|nmx_[0-9a-f]{8}\.txt)$'
-$taskIocName  = '^(MicrosoftEdgeUpdateTask[0-9a-f]{4}|WinComponent|WinUpdate|WinWatchdog|ZV7HqjIjz5|ZV7HqjIjz5Svc)$'
+# Huntress, Talos: default_jsbg.ashx (POST + X-Correlation-ID, fake 404), lib_/svc_ pages, in-memory shell loader
+$webRootIocName = '^(_vti_[0-9a-f]{6}\.aspx|w[0-9a-f]{8}\.aspx|zz_probe\.txt|o_[a-z0-9]{6}\.txt|nmx_[0-9a-f]{8}\.txt|nem_[0-9a-f]{8}\.txt|default_jsbg\.ashx|lib_[a-z0-9]{4,12}\.aspx|svc_[a-z0-9]{6}\.aspx|inject_memshell\.aspx)$'
+$taskIocName  = '^(MicrosoftEdgeUpdateTask[0-9a-f]{4}|WinComponent|WinUpdate|WinWatchdog|ZV7HqjIjz5|ZV7HqjIjz5Svc|npp_\d+)$'
 $startupIoc   = '^(MicrosoftEdgeUpdate\.cmd|[0-9a-f]{8}_svc\.cmd|WinComponent\.lnk)$'
 $runValueIoc  = '^(WinComponent|suFvKXWtWck)$'
 $accountIoc   = '^(svc_iis[0-9a-f]{6}|svc32)$'
@@ -89,12 +104,12 @@ $defenderIoc  = '(?i)webshell|Backdoor:(ASP|MSIL)|Potato|CoinMiner|XMRig|Cobalt|
 # Exploitation started after the 2026-12-08 disclosure; anything new since then in web roots, startup folders or tasks gets listed for review
 $attackStart  = [datetime]'2026-12-08'
 $attackDay    = $attackStart.ToString('yyyy-MM-dd')
-$shellNames   = '^(cmd|powershell|pwsh|python|pythonw|whoami|hostname|ipconfig|tasklist|netstat|route|certutil|bitsadmin|curl|net|net1|systeminfo|nltest|reg|sc|schtasks|wmic|rundll32|mshta|cscript|wscript|arp|nslookup|quser|netsh|findstr|cmdkey)\.exe$'
+$shellNames   = '^(cmd|powershell|pwsh|python|pythonw|whoami|hostname|ipconfig|tasklist|netstat|route|certutil|bitsadmin|curl|net|net1|systeminfo|nltest|reg|sc|schtasks|wmic|rundll32|mshta|cscript|wscript|arp|nslookup|quser|netsh|findstr|cmdkey|fltmc|msbuild|appcmd|aspnet_regiis)\.exe$'
 # w3wp starts these itself when ASP.NET compiles pages or a process crashes
 $benignChildren = '^(cvtres|conhost|WerFault|aspnet_compiler)\.exe$'
 $compilers      = '^(csc|vbc)\.exe$'
 # Attackers read the machine key from config and from the AutoGenKeys registry key (Rapid7, CrowdStrike, Field Effect)
-$keyTheftPattern = '(?i)machineKey|AutoGenKeys|DecryptionKey|ValidationKey'
+$keyTheftPattern = '(?i)machineKey|AutoGenKeys|DecryptionKey|ValidationKey|MachineKeySection'
 # TrustedSec: compatibility switches that turn the patched checks back off
 $compatSwitches = 'Switch.System.Web.UseLegacySuspiciousPhysicalPathCheck', 'aspnet:UseLegacySuspiciousPhysicalPathCheck',
                   'Switch.System.CodeDom.Compiler.DoNotSanitizeCodeDomPragmaFileName'
@@ -102,14 +117,15 @@ $compatSwitches = 'Switch.System.Web.UseLegacySuspiciousPhysicalPathCheck', 'asp
 # The local copy lets the scripts work without NinjaOne; the Ninja fields are a copy for groups and reports
 $stateKey = 'HKLM:\SOFTWARE\Dizparc\Nemesiis'
 $ninja    = [bool](Get-Command Ninja-Property-Set -ErrorAction SilentlyContinue)
-function Set-Field([string]$Name, $Value) {
+# -Optional: a field added in a later version may not exist in NinjaOne yet; that is a note, not a failed run
+function Set-Field([string]$Name, $Value, [switch]$Optional) {
     try {
         if (-not (Test-Path $stateKey)) { New-Item -Path $stateKey -Force | Out-Null }
         Set-ItemProperty -Path $stateKey -Name $Name -Value "$Value"
     } catch { Write-Output "WARN: could not save '$Name' in the registry: $($_.Exception.Message)"; $script:fieldErrors++ }
     if ($ninja) {
         try { Ninja-Property-Set $Name $Value | Out-Null }
-        catch { Write-Output "WARN: could not write field '$Name': $($_.Exception.Message)"; $script:fieldErrors++ }
+        catch { Write-Output "WARN: could not write field '$Name': $($_.Exception.Message)"; if (-not $Optional) { $script:fieldErrors++ } }
     }
 }
 # Local value first; NinjaOne covers the first run after upgrading and fields other scripts write (iisCveStatus)
@@ -139,21 +155,37 @@ function Get-StatusText([string]$Kind, [string]$Patch, [string]$Why) {
     }
 }
 
+# IIS writes a new #Fields header after a restart or a logging change, so each line is read with the header above it
+function Get-Headers([string]$Path) {
+    @(Select-String -Path $Path -Pattern '^#Fields: ' | ForEach-Object { New-Object PSObject -Property @{ Line = $_.LineNumber; Fields = @(($_.Line -replace '^#Fields: ', '').Trim() -split ' ') } })
+}
+function Get-HeaderFor($Headers, [int]$LineNumber) {
+    $h = $null; foreach ($x in $Headers) { if ($x.Line -lt $LineNumber) { $h = $x } else { break } }
+    if ($h) { $h.Fields } else { @() }
+}
+
 # Written for PowerShell 2.0 as well (Server 2008 R2): no CIM cmdlets, [pscustomobject], -in, -Raw, -File/-Directory or member enumeration.
 # Parses IIS W3C logs. Fields are counted from the end of the line, because the exploit URI itself contains spaces.
 function Get-ExploitHits([System.IO.FileInfo[]]$Files) {
     foreach ($f in $Files) {
         $hits = Select-String -Path $f.FullName -Pattern $exploitRegex -Encoding UTF8
         if (-not $hits) { continue }
-        $hdr = Select-String -Path $f.FullName -Pattern '^#Fields: ' | Select-Object -Last 1
-        $fields = if ($hdr) { ($hdr.Line -replace '^#Fields: ', '').Trim() -split ' ' } else { @() }
-        $stFromEnd = if ($fields -contains 'sc-status') { $fields.Count - [array]::IndexOf($fields, 'sc-status') } else { 0 }
-        $ipFromEnd = if ($fields -contains 'c-ip')      { $fields.Count - [array]::IndexOf($fields, 'c-ip') }      else { 0 }
-        # Attack tools put "NemesIIS" in their User-Agent: match only the request itself, never client-supplied headers
-        $hdrFromEnd = @('cs(User-Agent)', 'cs(Referer)', 'cs(Cookie)', 'cs-host', 'cs-username') | Where-Object { $fields -contains $_ } |
-                      ForEach-Object { $fields.Count - [array]::IndexOf($fields, $_) }
+        $headers = Get-Headers $f.FullName
+        $fields = $null
         foreach ($h in $hits) {
             if ($h.Line.StartsWith('#')) { continue }
+            $hf = Get-HeaderFor $headers $h.LineNumber
+            if (-not $fields -or ($hf -join ' ') -ne ($fields -join ' ')) {
+                $fields = $hf
+                $stFromEnd = if ($fields -contains 'sc-status') { $fields.Count - [array]::IndexOf($fields, 'sc-status') } else { 0 }
+                $ipFromEnd = if ($fields -contains 'c-ip')      { $fields.Count - [array]::IndexOf($fields, 'c-ip') }      else { 0 }
+                # Attack tools put "NemesIIS" in their User-Agent: match only the request itself, never client-supplied headers
+                $hdrFromEnd = @(@('cs(User-Agent)', 'cs(Referer)', 'cs(Cookie)', 'cs-host', 'cs-username') | Where-Object { $fields -contains $_ } |
+                              ForEach-Object { $fields.Count - [array]::IndexOf($fields, $_) })
+                $uaFromEnd  = if ($fields -contains 'cs(User-Agent)')  { $fields.Count - [array]::IndexOf($fields, 'cs(User-Agent)') } else { 0 }
+                $w32FromEnd = if ($fields -contains 'sc-win32-status') { $fields.Count - [array]::IndexOf($fields, 'sc-win32-status') } else { 0 }
+                $ttFromEnd  = if ($fields -contains 'time-taken')      { $fields.Count - [array]::IndexOf($fields, 'time-taken') } else { 0 }
+            }
             $t = $h.Line.TrimEnd() -split ' '
             $req = [string[]]$t.Clone()
             foreach ($e in $hdrFromEnd) { if ($req.Count -ge $e) { $req[$req.Count - $e] = '' } }
@@ -162,10 +194,21 @@ function Get-ExploitHits([System.IO.FileInfo[]]$Files) {
             if ($t[0] -lt $attackDay -and $reqText -notmatch $strongRegex) { continue }
             $decoded = try { [uri]::UnescapeDataString($reqText) } catch { $reqText }
             $kind = if ($decoded -match 'NEMESIIS') { 'probe' } elseif ($decoded -match $commandPattern) { 'COMMAND' } else { 'code' }
+            # A 200 on a request with only an odd quote or a "..." segment is ordinary traffic as often as not (search boxes, SPAs)
+            $strong = $reqText -match $strongRegex -or $decoded -match $strongRegex -or ($reqText -match '/\.{3,}/' -and $reqText -match $shapeRegex)
+            $status = if ($stFromEnd -and $t.Count -ge $stFromEnd) { $t[$t.Count - $stFromEnd] } else { '?' }
+            $w32 = if ($w32FromEnd -and $t.Count -ge $w32FromEnd) { $t[$t.Count - $w32FromEnd] } else { '' }
+            $ms  = if ($ttFromEnd -and $t.Count -ge $ttFromEnd) { [int64]("0$($t[$t.Count - $ttFromEnd])" -replace '\D', '') } else { 0 }
+            # Since Dec 11 commands ride in X-NT/X-C/X-Cmd headers IIS does not log. Field Effect: a command that ran ends as
+            # a 500 with win32 status 1236 (connection aborted) after about 22 s.
+            if ($strong -and $status -eq '500' -and $w32 -eq '1236' -and $ms -ge 15000) { $kind = 'COMMAND-HEADER' }
             New-Object PSObject -Property @{
+                Strong  = $strong
+                Scanner = [bool]($uaFromEnd -and $t.Count -ge $uaFromEnd -and $t[$t.Count - $uaFromEnd] -match $scannerUa)
+                Ms      = $ms
                 Time   = "$($t[0]) $($t[1])"
                 IP     = $(if ($ipFromEnd -and $t.Count -ge $ipFromEnd) { $t[$t.Count - $ipFromEnd] } else { '?' })
-                Status = $(if ($stFromEnd -and $t.Count -ge $stFromEnd) { $t[$t.Count - $stFromEnd] } else { '?' })
+                Status = $status
                 Kind   = $kind
                 File   = $f.Name
             }
@@ -177,19 +220,21 @@ function Get-ExploitHits([System.IO.FileInfo[]]$Files) {
 # then 206 Partial Content to the same client "right after". Short-name 404s alone are common scanner noise, so a client
 # counts only with a 206 within an hour after one of its short-name 404s. sc-win32-status 0 on that 404 means the short
 # name exists on disk; 2 means a guess (ionsec).
+function Get-BleedIndex($Fields) {
+    if (-not ($Fields -contains 'cs-uri-stem' -and $Fields -contains 'sc-status' -and $Fields -contains 'c-ip')) { return $null }
+    # Everything before cs-uri-stem is space-free, so the stem is counted from the start; status, win32 status and IP from the end
+    $w32 = if ($Fields -contains 'sc-win32-status') { $Fields.Count - [array]::IndexOf($Fields, 'sc-win32-status') } else { 0 }
+    ,@([array]::IndexOf($Fields, 'cs-uri-stem'), ($Fields.Count - [array]::IndexOf($Fields, 'sc-status')), ($Fields.Count - [array]::IndexOf($Fields, 'c-ip')), $w32)
+}
 function Get-BleedClients([System.IO.FileInfo[]]$Files) {
-    $short = @{}; $exists = @{}; $partial = @{}; $fmt = @{}
+    $short = @{}; $exists = @{}; $partial = @{}; $hdrs = @{}
     foreach ($f in $Files) {
-        $hdr = Select-String -Path $f.FullName -Pattern '^#Fields: ' | Select-Object -Last 1
-        $fields = if ($hdr) { ($hdr.Line -replace '^#Fields: ', '').Trim() -split ' ' } else { @() }
-        if (-not ($fields -contains 'cs-uri-stem' -and $fields -contains 'sc-status' -and $fields -contains 'c-ip')) { continue }
-        # Everything before cs-uri-stem is space-free, so the stem is counted from the start; status, win32 status and IP from the end
-        $w32 = if ($fields -contains 'sc-win32-status') { $fields.Count - [array]::IndexOf($fields, 'sc-win32-status') } else { 0 }
-        $fmt[$f.FullName] = @([array]::IndexOf($fields, 'cs-uri-stem'), ($fields.Count - [array]::IndexOf($fields, 'sc-status')), ($fields.Count - [array]::IndexOf($fields, 'c-ip')), $w32)
-        $ix = $fmt[$f.FullName]
+        $hdrs[$f.FullName] = Get-Headers $f.FullName
         foreach ($h in @(Select-String -Path $f.FullName -Pattern '~', '%7E' -SimpleMatch)) {
+            if ($h.Line.StartsWith('#')) { continue }
+            $ix = Get-BleedIndex (Get-HeaderFor $hdrs[$f.FullName] $h.LineNumber)
             $t = $h.Line.TrimEnd() -split ' '
-            if ($h.Line.StartsWith('#') -or $t.Count -lt $ix[1] -or $t.Count -le $ix[0]) { continue }
+            if (-not $ix -or $t.Count -lt $ix[1] -or $t.Count -le $ix[0]) { continue }
             if ($t[$ix[0]] -match '(~|%7E)\d' -and $t[$t.Count - $ix[1]] -eq '404') {
                 $ip = $t[$t.Count - $ix[2]]
                 $tm = try { [datetime]::ParseExact("$($t[0]) $($t[1])", 'yyyy-MM-dd HH:mm:ss', $null) } catch { continue }
@@ -202,11 +247,11 @@ function Get-BleedClients([System.IO.FileInfo[]]$Files) {
     if (-not $short.Count) { return }
     $ips = @($short.Keys)
     foreach ($f in $Files) {
-        if (-not $fmt.ContainsKey($f.FullName)) { continue }
-        $ix = $fmt[$f.FullName]
         foreach ($h in @(Select-String -Path $f.FullName -Pattern $ips -SimpleMatch)) {
+            if ($h.Line.StartsWith('#')) { continue }
+            $ix = Get-BleedIndex (Get-HeaderFor $hdrs[$f.FullName] $h.LineNumber)
             $t = $h.Line.TrimEnd() -split ' '
-            if ($h.Line.StartsWith('#') -or $t.Count -lt $ix[1]) { continue }
+            if (-not $ix -or $t.Count -lt $ix[1]) { continue }
             $ip = $t[$t.Count - $ix[2]]
             if (-not ($short.ContainsKey($ip) -and $t[$t.Count - $ix[1]] -eq '206')) { continue }
             $tm = try { [datetime]::ParseExact("$($t[0]) $($t[1])", 'yyyy-MM-dd HH:mm:ss', $null) } catch { continue }
@@ -214,6 +259,65 @@ function Get-BleedClients([System.IO.FileInfo[]]$Files) {
         }
     }
     foreach ($ip in $partial.Keys) { New-Object PSObject -Property @{ IP = $ip; ShortName404 = $short[$ip].Count; NameExists = [int]$exists[$ip]; Partial206 = $partial[$ip] } }
+}
+
+# Only global unicast counts as an internet source: not private, loopback, link-local, CGNAT, multicast, IPv6 ULA or link-local.
+function Test-PublicIp([string]$Ip) {
+    $Ip = $Ip.Trim('[', ']') -replace '%.*$', ''
+    if ($Ip -match '^::ffff:(\d+\.\d+\.\d+\.\d+)$') { $Ip = $matches[1] }
+    $a = $null
+    if (-not [Net.IPAddress]::TryParse($Ip, [ref]$a)) { return $false }
+    $b = $a.GetAddressBytes()
+    if ($b.Length -eq 16) { return ($b[0] -band 0xE0) -eq 0x20 }
+    # Azure load balancer probes and the platform DNS/metadata address look public but never come from the internet
+    if ("$a" -eq '168.63.129.16') { return $false }
+    -not ($b[0] -eq 10 -or $b[0] -eq 127 -or $b[0] -eq 0 -or $b[0] -ge 224 -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or
+          ($b[0] -eq 192 -and $b[1] -eq 168) -or ($b[0] -eq 169 -and $b[1] -eq 254) -or ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127))
+}
+function Get-Net24([string]$Ip) { if ($Ip -match '^(\d+\.\d+\.\d+)\.\d+$') { $matches[1] } else { ($Ip -split ':')[0..2] -join ':' } }
+
+# Who reaches IIS: client IPs from W3C site logs and HTTPERR, only on IIS binding ports (http.sys also serves WinRM, WSUS, ADFS).
+# X-Forwarded-For style columns are read when logged. Newest files first; stops once enough public sources are found or
+# the byte budget is spent, so busy internet-facing servers stay quick. The column map is rebuilt at every #Fields line.
+function Get-LogSources([System.IO.FileInfo[]]$Files, [string[]]$Ports) {
+    $r = @{ Public = @{}; Private = @{}; Xff = @{}; Lines = 0; Last = ''; Bytes = 0; Cut = $false; Oldest = '' }
+    foreach ($f in @($Files | Sort-Object LastWriteTime -Descending)) {
+        if ($r.Public.Count -ge 50 -or $r.Bytes -gt 200MB) { $r.Cut = $true; break }
+        $r.Bytes += $f.Length
+        $nf = 0; $ipIx = -1; $xIx = -1; $spIx = -1
+        $sr = try { New-Object IO.StreamReader($f.FullName) } catch { continue }
+        try {
+            while ($null -ne ($line = $sr.ReadLine())) {
+                if ($line.StartsWith('#')) {
+                    if ($line.StartsWith('#Fields: ')) {
+                        $fl = $line.Substring(9).Trim() -split ' '
+                        $nf = $fl.Count; $ipIx = [array]::IndexOf($fl, 'c-ip'); $spIx = [array]::IndexOf($fl, 's-port'); $xIx = -1
+                        for ($i = 0; $i -lt $nf; $i++) { if ($fl[$i] -match '(?i)x-forwarded-for|x-real-ip|true-client-ip|x-client-ip') { $xIx = $i } }
+                    }
+                    continue
+                }
+                if ($ipIx -lt 0) { continue }
+                $t = $line.Split(' ')
+                if ($t.Count -lt $nf) { continue }
+                # The URI may hold spaces, so fields after it are counted from the end
+                $ip = $t[$t.Count - ($nf - $ipIx)]
+                if ($spIx -ge 0 -and $Ports -and $Ports -notcontains $t[$t.Count - ($nf - $spIx)]) { continue }
+                $r.Lines++
+                $when = "$($t[0]) $($t[1])"
+                if (-not $r.Oldest -or $when -lt $r.Oldest) { $r.Oldest = $when }
+                # Most lines repeat a known client, so the address is only parsed the first time
+                if ($r.Public.ContainsKey($ip) -or (-not $r.Private.ContainsKey($ip) -and (Test-PublicIp $ip))) { $r.Public[$ip] = 1 + [int]$r.Public[$ip]; if ($when -gt $r.Last) { $r.Last = $when } }
+                else { $r.Private[$ip] = 1 + [int]$r.Private[$ip] }
+                if ($xIx -ge 0) {
+                    foreach ($xi in ($t[$t.Count - ($nf - $xIx)] -split ',')) {
+                        $xi = $xi.Trim() -replace '^\[([^\]]+)\](:\d+)?$', '$1' -replace '^(\d+\.\d+\.\d+\.\d+):\d+$', '$1'
+                        if ($xi -and $xi -ne '-' -and (Test-PublicIp $xi)) { $r.Xff[$xi] = 1 + [int]$r.Xff[$xi] }
+                    }
+                }
+            }
+        } finally { $sr.Close() }
+    }
+    $r
 }
 
 function Get-EventData($Event) {
@@ -278,9 +382,13 @@ try {
 
     $logDirs = New-Object System.Collections.Generic.List[string]
     $logDirs.Add("$env:SystemDrive\inetpub\logs\LogFiles")
-    $ahc = "$env:windir\System32\inetsrv\config\applicationHost.config"
+    # A 32-bit agent PowerShell sees SysWOW64 instead of System32 and would find no IIS config
+    $inetsrv = if ([IntPtr]::Size -eq 4 -and (Test-Path "$env:windir\Sysnative")) { "$env:windir\Sysnative\inetsrv" } else { "$env:windir\System32\inetsrv" }
+    $ahc = "$inetsrv\config\applicationHost.config"
     $net4Pools = 0; $net2Pools = 0; $siteCount = 0
     $appRoots = New-Object System.Collections.Generic.List[string]
+    $bindPorts = New-Object System.Collections.Generic.List[string]; $bindIps = New-Object System.Collections.Generic.List[string]
+    $logGaps = New-Object System.Collections.Generic.List[string]
     if (Test-Path $ahc) {
         [xml]$cfg = [IO.File]::ReadAllText($ahc)
         $sites = $cfg.configuration.'system.applicationHost'.sites
@@ -289,6 +397,26 @@ try {
             if ($vd -and $vd.physicalPath) { $appRoots.Add([Environment]::ExpandEnvironmentVariables($vd.physicalPath).TrimEnd('\')) } } } }
         foreach ($dir in @($sites.siteDefaults.logFile.directory) + @(@($sites.site) | ForEach-Object { $_.logFile.directory })) {
             if ($dir) { $logDirs.Add([Environment]::ExpandEnvironmentVariables($dir)) }
+        }
+        $logCfg = $cfg.configuration.'system.applicationHost'.log
+        if ($logCfg -and $logCfg.centralLogFileMode -and $logCfg.centralLogFileMode -ne 'Site') {
+            $logGaps.Add("central logging $($logCfg.centralLogFileMode)")
+            if ($logCfg.centralW3CLogFile.directory) { $logDirs.Add([Environment]::ExpandEnvironmentVariables($logCfg.centralW3CLogFile.directory)) }
+        }
+        $defLf = $sites.siteDefaults.logFile
+        foreach ($s in @($sites.site)) {
+            foreach ($b in @($s.bindings.binding) | Where-Object { $_ -and $_.protocol -match '^https?$' }) {
+                $bi = "$($b.bindingInformation)" -split ':'
+                if ($bi.Count -ge 3) { $bindPorts.Add($bi[-2]); $bindIps.Add((($bi[0..($bi.Count - 3)]) -join ':').Trim('[', ']')) }
+            }
+            # Site setting first, then siteDefaults, then the schema default
+            $lf = $s.logFile
+            $en  = if ($lf -and $lf.HasAttribute('enabled')) { $lf.enabled } elseif ($defLf -and $defLf.HasAttribute('enabled')) { $defLf.enabled } else { 'true' }
+            $fmt = if ($lf -and $lf.HasAttribute('logFormat')) { $lf.logFormat } elseif ($defLf -and $defLf.HasAttribute('logFormat')) { $defLf.logFormat } else { 'W3C' }
+            $tgt = if ($lf -and $lf.HasAttribute('logTargetW3C')) { $lf.logTargetW3C } elseif ($defLf -and $defLf.HasAttribute('logTargetW3C')) { $defLf.logTargetW3C } else { 'File' }
+            if ($en -eq 'false') { $logGaps.Add("logging off: $($s.name)") }
+            elseif ($fmt -ne 'W3C') { $logGaps.Add("$fmt log format: $($s.name)") }
+            elseif ($tgt -notmatch 'File') { $logGaps.Add("ETW-only logging: $($s.name)") }
         }
         $pools = $cfg.configuration.'system.applicationHost'.applicationPools
         # IIS treats a missing managedRuntimeVersion as the pool default, and a missing default as v4.0
@@ -363,15 +491,21 @@ try {
         $bleed = @(Get-BleedClients $files | Sort-Object Partial206 -Descending)
         $d.Add("Logs scanned: $($files.Count) files in $(@($logDirs | Sort-Object -Unique | Where-Object { Test-Path $_ }).Count) dir(s)")
     }
-    $ok   = @($hits | Where-Object { $_.Status -eq '200' })
-    $okCmd = @($ok | Where-Object { $_.Kind -eq 'COMMAND' })
+    $scan = @($hits | Where-Object { $_.Scanner })
+    $ok   = @($hits | Where-Object { -not $_.Scanner -and (($_.Status -eq '200' -and $_.Strong) -or $_.Kind -eq 'COMMAND-HEADER') })
+    $weak200 = @($hits | Where-Object { -not $_.Scanner -and $_.Status -eq '200' -and -not $_.Strong })
+    $okCmd = @($ok | Where-Object { $_.Kind -like 'COMMAND*' })
     $byStatus = ($hits | Group-Object Status | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
     $d.Add("Exploit requests: $($hits.Count) $(if ($hits) { "[$byStatus] first $($hits[0].Time) last $($hits[-1].Time) UTC" })")
     if ($ok) {
         $byKind = ($ok | Group-Object Kind | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
-        $d.Add("SUCCESSFUL (HTTP 200, code most likely ran): $($ok.Count) [$byKind]")
-        $ok | Sort-Object Time | Select-Object -Last 15 | ForEach-Object { $d.Add("  $($_.Time) UTC  $($_.IP)  $($_.Kind)  $($_.File)") }
+        $d.Add("SUCCESSFUL (HTTP 200, or a 500 after 15+ s with win32 1236 = header command; code most likely ran): $($ok.Count) [$byKind]")
+        $ok | Sort-Object Time | Select-Object -Last 15 | ForEach-Object { $d.Add("  $($_.Time) UTC  $($_.IP)$(if (-not (Test-PublicIp $_.IP)) { ' (private)' })  $($_.Kind)  $($_.File)") }
+        # Internal sources are often the customer's own vulnerability scanner or a proxy hiding the real client
+        if (-not @($ok | Where-Object { Test-PublicIp $_.IP }).Count) { $d.Add('  all from private addresses: an internal scanner, or a proxy in front (check its logs for the real client)') }
     }
+    if ($scan) { $d.Add("Known checker/PoC user agents: $($scan.Count) request(s), $(@($scan | Where-Object { $_.Status -eq '200' }).Count) answered 200 (testing, not counted as exploits)") }
+    if ($weak200) { $d.Add("HTTP 200 on requests with only an odd quote or '...' segment: $($weak200.Count) (not counted as exploits; no WinSxS or webadmin target)") }
     $err500 = @($hits | Where-Object { $_.Status -eq '500' })
     if ($err500) {
         $d.Add("HTTP 500 on exploit requests: $($err500.Count) (reached ASP.NET; compare these times with EDR)")
@@ -412,6 +546,7 @@ try {
     $explicitKey = New-Object System.Collections.Generic.List[string]; $encryptedKey = 0
     $compatOn = New-Object System.Collections.Generic.List[string]; $shortNamed = 0; $runAllMods = 0; $pwConn = 0
     $otherSecret = New-Object System.Collections.Generic.List[string]
+    $q7x = New-Object System.Collections.Generic.List[string]
     $fso = try { New-Object -ComObject Scripting.FileSystemObject } catch { $null }
     foreach ($cf in @(@($appRoots | Sort-Object -Unique | ForEach-Object { "$_\web.config" }) + $fwConfigs)) {
         if (-not (Test-Path -ErrorAction SilentlyContinue -LiteralPath $cf)) { continue }
@@ -426,6 +561,8 @@ try {
             # IIS2Bleed reaches web.config only through its 8.3 name, and not when every request goes through managed modules
             if ($fso) { try { if ($fso.GetFile($cf).ShortName -match '~\d') { $shortNamed++ } } catch { } }
             if ($txt -match 'runAllManagedModulesForAllRequests\s*=\s*"true"') { $runAllMods++ }
+            # Huntress: a handler for the made-up .q7x extension serves the attackers' shell
+            if ($txt -match '(?i)path\s*=\s*"[^"]*\.q7x"') { $q7x.Add($cf) }
             $pwConn += [regex]::Matches($txt, '(?i)connectionString\s*=\s*"[^"]*\b(password|pwd)\s*=').Count
             # Other secrets IIS2Bleed or injected code could read. Names only, never values.
             # Settings about secrets (PasswordChangeEnabled, TokenLifetime, CredentialType) hold flags, numbers and names, not secrets
@@ -458,8 +595,10 @@ try {
                 Where-Object { $_.Message -match '0x0000003b|0x000000000000003b' } } catch { })
     if ($w3) { $d.Add("IIS2Bleed exposure: HTTP/2 over TLS $(if ($h2) { 'on' } else { 'off' }) | HTTPS bindings $httpsBind (HTTP/2 disabled on $h2Off) | web.config with 8.3 name $shortNamed | runAllManagedModules=true $runAllMods$(if ($crash3B) { " | bugcheck 0x3B crashes: $($crash3B.Count)" })") }
 
-    # --- Host IOCs
+    # --- Host IOCs. Review items are leads, not proof: they go in the details but leave the verdict alone.
     $ioc = New-Object System.Collections.Generic.List[string]
+    $review = New-Object System.Collections.Generic.List[string]
+    foreach ($c in $q7x) { $ioc.Add(".q7x handler mapping in $c") }
     foreach ($p in $iocPaths) { if (Test-Path -ErrorAction SilentlyContinue -LiteralPath $p) { $ioc.Add("$p (created $((Get-Item -LiteralPath $p -Force).CreationTimeUtc.ToString('yyyy-MM-dd HH:mm'))Z)") } }
     # Temp folders an app pool can write to: Windows\Temp, every profile (pools with a loaded profile), NetworkService, LocalService
     $tempDirs = @("$env:windir\Temp", "$env:windir\ServiceProfiles\NetworkService\AppData\Local\Temp", "$env:windir\ServiceProfiles\LocalService\AppData\Local\Temp") +
@@ -470,6 +609,8 @@ try {
         foreach ($f in @(Get-ChildItem -LiteralPath $td -Force -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer -and $_.LastWriteTime -gt $attackStart })) {
             $when = $f.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm')
             if ($f.Name -match $tempIocName) { $ioc.Add("$($f.FullName) (written ${when}Z)") }
+            # Field Effect's p.ps1 has a name admins use too
+            elseif ($f.Name -eq 'p.ps1') { $review.Add("$($f.FullName) (written ${when}Z; name used by one loader)") }
             # Acronis: payload tmp*.tmp of exactly 1,629,184 bytes; Field Effect: whoami output in KB<digits>.tmp, %TEMP%\o with ENDNMSS
             elseif ($f.Name -match '^tmp[0-9A-F]+\.tmp$' -and $f.Length -eq 1629184) { $ioc.Add("$($f.FullName) 1629184 bytes (written ${when}Z)") }
             elseif ($f.Name -match '^KB\d+\.tmp$' -and $f.Length -lt 512 -and ((Get-Content -LiteralPath $f.FullName -TotalCount 2) -join ' ') -match '\\') { $ioc.Add("$($f.FullName) looks like whoami output (written ${when}Z)") }
@@ -505,7 +646,7 @@ try {
         if ($par -and $par.Name -eq 'w3wp.exe') { $ioc.Add("child of w3wp: PID $($_.ProcessId) $($_.CommandLine)") } }
     # Get-NetTCPConnection is missing on Server 2008 R2 / Windows 7; fall back to netstat there
     $conns = if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) { Get-NetTCPConnection -ErrorAction SilentlyContinue } else {
-        netstat -ano | Select-String '^\s*TCP' | ForEach-Object { $c = ($_.Line.Trim() -split '\s+'); New-Object PSObject -Property @{RemoteAddress = ($c[2] -replace ':\d+$', ''); RemotePort = ($c[2] -replace '^.*:', ''); State = $c[3]; OwningProcess = [int]$c[4]} } }
+        netstat -ano | Select-String '^\s*TCP' | ForEach-Object { $c = ($_.Line.Trim() -split '\s+'); New-Object PSObject -Property @{RemoteAddress = ($c[2] -replace ':\d+$', '').Trim('[', ']'); RemotePort = ($c[2] -replace '^.*:', ''); LocalPort = ($c[1] -replace '^.*:', ''); State = $c[3]; OwningProcess = [int]$c[4]} } }
     $conns | Where-Object { $iocIPs -contains $_.RemoteAddress } |
         ForEach-Object { $ioc.Add("connection to IOC IP $($_.RemoteAddress):$($_.RemotePort) $($_.State) from $((Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).Path)") }
     # Windows PowerShell event 400 keeps the full command line; the stage-2 loader was an encoded DownloadString
@@ -516,8 +657,40 @@ try {
         if ($cmd -match '-e(nc|ncodedcommand)?\s+([A-Za-z0-9+/=]{20,})') { try { $plain = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($matches[2])) } catch {} }
         if ($plain -match 'DownloadString|DownloadFile|Invoke-WebRequest|iwr |Start-BitsTransfer' -and ($plain -match ($iocIPs -join '|' -replace '\.', '\.') -or $plain -match 'https?://\d{1,3}(\.\d{1,3}){3}')) {
             $ioc.Add("download cradle $($_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm'))Z: $($plain.Substring(0, [math]::Min(200, $plain.Length)))") } }
-    # Review items are leads, not proof: they go in the details but leave the verdict alone
-    $review = New-Object System.Collections.Generic.List[string]
+    # --- Internet reachability: only an outside test proves it, so this weighs the evidence on the host (counts, never client IPs)
+    $internet = ''
+    if ($w3) {
+        $ports = @($bindPorts | Sort-Object -Unique)
+        $src = Get-LogSources $files $ports
+        $errDir = "$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters' -ErrorAction SilentlyContinue).ErrorLoggingDir)"
+        $errDir = if ($errDir) { Join-Path ([Environment]::ExpandEnvironmentVariables($errDir)) 'HTTPERR' } else { "$env:windir\System32\LogFiles\HTTPERR" }
+        $errFiles = @(Get-ChildItem -LiteralPath $errDir -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer -and $_.LastWriteTime -gt $since })
+        $esrc = Get-LogSources $errFiles $ports
+        $pub = @{}; foreach ($k in @($src.Public.Keys) + @($esrc.Public.Keys)) { $pub[(Get-Net24 $k)] = 1 }
+        $xff = @{}; foreach ($k in @($src.Xff.Keys)) { $xff[(Get-Net24 $k)] = 1 }
+        $nicPub = @(Get-WmiObject Win32_NetworkAdapterConfiguration -Filter 'IPEnabled = TRUE' -ErrorAction SilentlyContinue | ForEach-Object { @($_.IPAddress) } | Where-Object { $_ -and (Test-PublicIp $_) })
+        $nicBound = @($nicPub | Where-Object { $bindIps -contains $_ -or $bindIps -contains '*' -or $bindIps -contains '' })
+        $livePub = @($conns | Where-Object { $_.State -match '^(Established|ESTABLISHED|5)$' -and $ports -contains "$($_.LocalPort)" -and (Test-PublicIp "$($_.RemoteAddress)") })
+        $livePub24 = @{}; foreach ($c in $livePub) { $livePub24[(Get-Net24 "$($c.RemoteAddress)")] = 1 }
+        $span = if ($src.Oldest) { try { [int]((Get-Date).ToUniversalTime() - [datetime]::ParseExact($src.Oldest, 'yyyy-MM-dd HH:mm:ss', $null)).TotalDays } catch { 0 } } else { 0 }
+        $topPriv = @($src.Private.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3)
+        $topShare = if ($src.Lines) { (($topPriv | Measure-Object Value -Sum).Sum) / $src.Lines } else { 0 }
+        $proxyCol = @($src.Xff.Keys).Count -gt 0
+        $internet =
+            if ($pub.Count -ge 5 -or $livePub24.Count) { "REACHABLE - public clients from $($pub.Count) /24 network(s)$(if ($livePub.Count) { ", $($livePub.Count) live connection(s) now" })$(if ($src.Last) { ", last $($src.Last) UTC" })" }
+            elseif ($xff.Count -ge 5) { "REACHABLE via proxy - X-Forwarded-For shows public clients from $($xff.Count) /24 network(s)" }
+            elseif ($pub.Count) { "LIKELY - public clients from $($pub.Count) /24 network(s) only (VPN or partner access?)" }
+            elseif ($nicBound.Count) { "LIKELY - public IP on a network adapter and IIS bound to it; no public clients in logs" }
+            elseif ($xff.Count) { "LIKELY via proxy - X-Forwarded-For shows public clients from $($xff.Count) /24 network(s)" }
+            elseif ($src.Lines -and $topShare -ge 0.95 -and $topPriv.Count -le 3) { "BEHIND PROXY? - $([int]($topShare * 100))% of requests from $(($topPriv | ForEach-Object { $_.Key }) -join ', '); check what is in front" }
+            elseif ($src.Lines -and $span -ge 7 -and -not $logGaps.Count) { "NOT SEEN - only private clients in $span days of logs" }
+            else { "UNKNOWN - $(if (-not $src.Lines) { 'no readable site log lines' } elseif ($span -lt 7) { "logs cover only $span day(s)" } else { 'some sites not logged to W3C files' })" }
+        $d.Add("Internet: $internet")
+        $d.Add("  site logs: $($src.Lines) requests over $span day(s), public sources $(@($src.Public.Keys).Count) in $(@($src.Public.Keys | ForEach-Object { Get-Net24 $_ } | Sort-Object -Unique).Count) /24, private sources $(@($src.Private.Keys).Count)$(if ($src.Cut) { ' (stopped early)' })" +
+               " | HTTPERR public sources $(@($esrc.Public.Keys).Count) | NIC public IP $(if ($nicPub.Count) { "yes$(if ($nicBound.Count) { ', IIS bound' })" } else { 'no' })" +
+               " | live public connections $($livePub.Count)$(if ($proxyCol) { " | X-Forwarded-For public $($xff.Count) /24" })$(if ($logGaps.Count) { ' | ' + (($logGaps | Select-Object -First 4) -join ', ') })")
+    }
+
 
     # Web roots: keyed webshells by name, plus any page created since exploitation began (deployments show up here too)
     # Field Effect saw write tests under the Essentials dashboard site too
@@ -605,11 +778,25 @@ try {
     $sbParts = @($sbEv | ForEach-Object { $dt = Get-EventData $_; New-Object PSObject -Property @{ Id = "$($dt['ScriptBlockId'])"; Path = "$($dt['Path'])"; Text = "$($dt['ScriptBlockText'])"; Time = $_.TimeCreated } })
     $ownIds = @{}
     $sbParts | Where-Object { $_.Text -match 'Detect-Nemesiis|Investigate-NemesiisHost|Rotate-IISMachineKey|Nemesiis-Tool|nemesiisDetails' -or $_.Path -match '(?i)NinjaRMMAgent|\\Dizparc-Nemesiis\\|\\Windows\\Temp\\IISSecure\\(FixNemesIIS|CheckBleed|FixBleed|CheckBypass|FixBypass|RotateKeys|Hunt)\.ps1$|\\(Secure-IISServer|Rotate-IISMachineKey|Find-IISCompromise)\.ps1$' } | ForEach-Object { $ownIds[$_.Id] = 1 }
+    # Any other hunting or remediation script also lists IOC IPs and folder names, while a loader names one or two: a script block
+    # holding three or more different indicators is a defender's tool. machineKey/AutoGenKeys reads alone are what rotation tools do.
+    $toolIds = @{}
+    foreach ($g in @($sbParts | Group-Object Id)) {
+        $all = ($g.Group | ForEach-Object { $_.Text }) -join "`n"
+        $n = @([regex]::Matches($all, $ipRx) | ForEach-Object { $_.Value } | Sort-Object -Unique).Count +
+             @([regex]::Matches($all, $iocDomains) | ForEach-Object { $_.Value.ToLower() } | Sort-Object -Unique).Count +
+             @([regex]::Matches($all, '(?i)EdgeComponentStaging|Invoke-ConPtyShell|GodPotato|_vti_|nmx_|ENDNMSS') | ForEach-Object { $_.Value.ToLower() } | Sort-Object -Unique).Count
+        if ($n -ge 3) { $toolIds[$g.Name] = 1 }
+    }
+    $reviewedIds = @{}
     foreach ($sb in ($sbParts | Where-Object { -not $ownIds.ContainsKey($_.Id) })) {
-        if ($sb.Text -match $ipRx -or $sb.Text -match $iocDomains -or $sb.Text -match 'EdgeComponentStaging|Invoke-ConPtyShell|AutoGenKeys|\[char\]47') {
-            $first = (($sb.Text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' ') -replace '\s+', ' '
-            $ioc.Add("PowerShell 4104 $($sb.Time.ToUniversalTime().ToString('yyyy-MM-dd HH:mm'))Z$(if ($sb.Path) { " $($sb.Path)" }): $($first.Substring(0, [math]::Min(200, $first.Length)))")
-        }
+        $first = (($sb.Text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' ') -replace '\s+', ' '
+        $line = "PowerShell 4104 $($sb.Time.ToUniversalTime().ToString('yyyy-MM-dd HH:mm'))Z$(if ($sb.Path) { " $($sb.Path)" }): $($first.Substring(0, [math]::Min(200, $first.Length)))"
+        $hasIoc = $sb.Text -match $ipRx -or $sb.Text -match $iocDomains -or $sb.Text -match 'EdgeComponentStaging|Invoke-ConPtyShell|\[char\]47'
+        # Large blocks are logged in parts: one review line per script block is enough
+        if ($toolIds.ContainsKey($sb.Id)) { if ($hasIoc -and -not $reviewedIds[$sb.Id]) { $reviewedIds[$sb.Id] = 1; $review.Add("security script with an IOC list (not counted): $line") } }
+        elseif ($hasIoc) { $ioc.Add($line) }
+        elseif ($sb.Text -match 'AutoGenKeys' -and -not $reviewedIds[$sb.Id]) { $reviewedIds[$sb.Id] = 1; $review.Add("machine key read: $line") }
     }
 
     # Process history: shells and discovery tools under w3wp are IOCs, anything else w3wp started is a lead.
@@ -633,8 +820,9 @@ try {
     if ($review.Count) { $d.Add('REVIEW (leads, not proof):'); $review | ForEach-Object { $d.Add("  $_") } }
 
     # --- Verdict
-    $why = if ($ioc) { 'attacker files or activity on host' } elseif ($okCmd) { "commands executed ($($okCmd.Count))" }
-           elseif ($ok) { 'code executed, probes only' }
+    $okSrc = if ($ok -and -not @($ok | Where-Object { Test-PublicIp $_.IP }).Count) { ' from internal address' } else { '' }
+    $why = if ($ioc) { 'attacker files or activity on host' } elseif ($okCmd) { "commands executed ($($okCmd.Count))$okSrc" }
+           elseif ($ok) { "code executed, probes only$okSrc" }
            elseif ($compileAtHit) { "compiler ran at $($compileAtHit.Count) exploit times, execution not ruled out - check EDR" }
            elseif ($err500 -and ($aspOther -or -not $aspCompile)) { "HTTP 500 on $($err500.Count) attempts, execution not ruled out - check EDR" }
            elseif ($err500) { 'no evidence of execution (500s were compile errors)' }
@@ -684,7 +872,7 @@ try {
     else {
         $newOk   = @($ok   | Where-Object { $_.Time -gt $prevScan })
         $newHits = @($hits | Where-Object { $_.Time -gt $prevScan })
-        if ($newOk)   { $changes.Add("NEW SUCCESSFUL EXPLOITS: $($newOk.Count) (commands $(@($newOk | Where-Object { $_.Kind -eq 'COMMAND' }).Count)) from $((($newOk | Select-Object -ExpandProperty IP -Unique) -join ', '))") }
+        if ($newOk)   { $changes.Add("NEW SUCCESSFUL EXPLOITS: $($newOk.Count) (commands $(@($newOk | Where-Object { $_.Kind -like 'COMMAND*' }).Count)) from $((($newOk | Select-Object -ExpandProperty IP -Unique) -join ', '))") }
         if ($newHits) { $changes.Add("new attempts: $($newHits.Count)") }
     }
     if ($prev['nemesiisStatus'] -and $prev['nemesiisStatus'] -ne $status) { $changes.Add("status: '$($prev['nemesiisStatus'])' -> '$status'") }
@@ -697,6 +885,7 @@ try {
     Set-Field nemesiisAttemptCount $hits.Count
     Set-Field nemesiisLastSeen $(if ($last) { "$last UTC" } else { '-' })
     Set-Field nemesiisKeyRotation $keyAdvice
+    if ($internet) { Set-Field nemesiisInternet $(if ($internet.Length -gt 150) { $internet.Substring(0, 147) + '...' } else { $internet }) -Optional }
     $text = $d -join "`n"
     if ($text.Length -gt 9900) { $text = $text.Substring(0, 9900) + "`n[truncated]" }
     Set-Field nemesiisDetails $text

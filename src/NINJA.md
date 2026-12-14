@@ -19,11 +19,12 @@ The name is what the scripts write to; the label is what technicians see in colu
 | Name | Label | Type | Content |
 |---|---|---|---|
 | `nemesiisStatus` | NemesIIS: status | Text | Plain-language verdict, see below |
-| `nemesiisExploitCount` | NemesIIS: successful exploits | Integer | Exploit requests IIS answered with HTTP 200 (attacker code most likely ran) |
+| `nemesiisExploitCount` | NemesIIS: successful exploits | Integer | Exploit-shaped requests IIS answered with HTTP 200, plus header commands (500, win32 1236, 15+ s); attacker code most likely ran |
 | `nemesiisAttemptCount` | NemesIIS: exploit attempts | Integer | All exploit requests found in IIS logs |
 | `nemesiisLastSeen` | NemesIIS: last hit (UTC) | Text | Time of the last successful exploit, else the last attempt |
 | `nemesiisDetails` | NemesIIS: scan details | Multi-line | Evidence: OS, .NET and patch build, IIS, log stats, 200 and 500 requests, sources, ASP.NET events, IIS2Bleed pattern, explicit machineKey files, w3wp process history, attacker files, review leads |
 | `nemesiisKeyRotation` | Nemes IIS: Key Rotation | Text | Rotation advice from the detector; the rotation writes its outcome here (see Machine key rotation) |
+| `nemesiisInternet` | NemesIIS: internet | Text | Whether IIS is reachable from the internet, see Internet reachability. Optional: until the field exists the run only warns |
 
 Limits that matter: Text 200 characters, Multi-line 10,000 (the scripts cut details at 9,900).
 
@@ -91,13 +92,14 @@ The filter, report and condition steps were not checked against the NinjaOne UI;
 
 ## IOCs
 
-From the first confirmed case (VAKUUMSRV02, 2026-12-10) and public reporting (Huntress, Blackpoint).
+From our first confirmed case (2026-12-10) and public reporting (Huntress, Blackpoint, Field Effect, Acronis, Talos).
 Extend `$iocPaths`, `$iocGlobs` and `$iocIPs` in `Detect-Nemesiis.ps1` as new cases appear.
 
 - Request shape (CERT-EU, TrustedSec, Censys): any `WinSxS` page (Censys found 55-65 usable pages per OS, so
   `aspnet_webadmin` is only the PoC's choice); Unicode quotes and line separators encoded (`%E2%80%9C`, `%E2%80%9D`,
   `%E2%80%A8`, `%E2%80%A9`, `%EF%BC%82`, `%u201D`...) or literal, since IIS logs decoded UTF-8; VB directives
-  `Shared Sub New`, `%23If`, `%23Const`, `%23ExternalSource`; 3+ dot path segments `/.../`. Probes echo `NEMESIIS-RCE`.
+  `Shared Sub New`, `Sub R(__ctrl)`, `#If`/`%23If`, `#Const`, `#ExternalSource`; 3+ dot path segments `/.../`; the stem
+  `/:",1)` IIS logs once it strips the cookieless `/(X(A))/` segment (Huntress, Field Effect). Probes echo `NEMESIIS-RCE`.
   The User-Agent and other client headers are never matched. Before 2026-12-08 only the specific markers (WinSxS,
   aspnet_webadmin, VB directives) count, since generic traversal scanners also send `/.../` and odd quotes.
 - Execution evidence that overrides the status code: an ASP.NET event for a WinSxS page with the `Cannot use a leading ..
@@ -123,13 +125,23 @@ Extend `$iocPaths`, `$iocGlobs` and `$iocIPs` in `Detect-Nemesiis.ps1` as new ca
   Mallox names, or any detection under `inetpub`, `Temporary ASP.NET Files` or `Windows\Temp`, are IOCs
 - Huntress: `_vti_<6 hex>.aspx` webshells in `aspnet_client`, `system_web`, `Config`, `App_Start`; scheduled task
   `MicrosoftEdgeUpdateTask<4 hex>`; `%Startup%\MicrosoftEdgeUpdate.cmd`; Defender exclusion for `C:\ProgramData\netsvc`
+- Field Effect, from 2026-12-11: commands ride in `X-NT`, `X-C` or `X-Cmd` request headers, which IIS does not log. A
+  command that ran ends as a 500 with `sc-win32-status` 1236 after about 22 seconds; such requests count as successful
+  (`COMMAND-HEADER`). Needs the `time-taken` and `sc-win32-status` log fields (on by default).
+- Huntress, Talos: `default_jsbg.ashx`, `lib_<rand>.aspx`, `svc_<6>.aspx`, `inject_memshell.aspx` and `nem_<8 hex>.txt` in
+  web roots; a `.q7x` handler mapping in web.config; `nemesis_part_<n>.txt` in temp folders; `C:\ProgramData\pwsh.exe`,
+  `ProgramData\WinHost`, `Public\ws.b64`, `Public\pot.ps1`, `Public\Music\6666.msi` and `sspicli.dll`; task `npp_<n>`;
+  domains `nemesis-relay.*.workers.dev`, `downlsrv.com`; `fltmc`, `msbuild`, `appcmd` and `aspnet_regiis` under `w3wp`
+- Not counted as exploits: user agents `nemesiis-cve-2026-142748-poc`, `Nemesiis-Auditor` and `exposure-check`
+  (public checkers; Previdian, TrustedSec), and 200s on requests whose only match is an odd quote or a `...` segment
 - IIS2Bleed (Equixly, ThreatMon): 404 on an 8.3 short name such as `WEB~1.CON`, then 206 to the same client
 - Attackers search for `machineKey`. Patching does not invalidate a stolen key, so rotate it (and
   web.config secrets) on any `COMPROMISED` server, even after patching.
 
 ## Limits
 
-- A success means HTTP 200 on an exploit request. No status code proves an attempt failed: a 500 can
+- A success means HTTP 200 on an exploit-shaped request, or a header command (see IOCs). Status codes prove neither
+  way: a 200 can come back without execution (Field Effect), and a 500 can
   follow code that already ran (Huntress), so unexplained 500s say `execution not ruled out`. A 500 that
   ASP.NET logged as a compile error is counted as not executed, since a failed compile leaves nothing to run.
 - Requests that leave no IIS log (logging off, logs older than `daysBack` or deleted) are missed; the
@@ -156,12 +168,36 @@ Extend `$iocPaths`, `$iocGlobs` and `$iocIPs` in `Detect-Nemesiis.ps1` as new ca
   detector or run from the NinjaOne agent's scripting folder are skipped, since they contain the same strings. So are
   IIS2heal's scripts (`Secure-IISServer.ps1`, `Rotate-IISMachineKey.ps1`, `Find-IISCompromise.ps1`, and the steps its
   wrapper saves in `%windir%\Temp\IISSecure`), which otherwise show up as a false COMPROMISED verdict after a rotation.
+  Any other script block with three or more different indicators is a hunting or remediation tool, not a loader: it is
+  listed under REVIEW instead. Reads of `AutoGenKeys` alone are REVIEW too, since rotation tools do the same.
+- Successful exploits from private addresses only get "from internal address" in the status: usually the customer's own
+  vulnerability scanner, or a proxy in front that hides the real client (check its logs).
 - In-memory payloads leave no process, file or 4688 event; a clean result is not proof. Security 4663 on the WinSxS page
   (Huntress, Field Effect) is the high-fidelity signal but needs a SACL set beforehand; this script does not set one.
 - The Windows script runs on PowerShell 2.0 (Server 2008 R2) and later.
-- The IIS log parser reads each file's last `#Fields:` header and counts columns from the end of the line.
+- The IIS log parser reads every line with the `#Fields:` header above it (IIS writes a new one after a restart or a
+  logging change) and counts columns from the end of the line.
 - The Linux script reads combined/common log format for the status code. A HAProxy or custom format
   still counts attempts, but `answered 200` stays 0.
+
+## Internet reachability
+
+Only a test from outside proves a server is reachable. The detector weighs what the server itself shows and writes the
+verdict to `nemesiisInternet` and the `Internet:` line in the details. It counts addresses and never writes client IPs.
+
+- Sources: client IPs in the site logs and HTTPERR (only on IIS binding ports, since http.sys also serves WinRM, WSUS and
+  ADFS), X-Forwarded-For style log columns, a public IP on a network adapter IIS is bound to, and live connections to IIS
+  from public addresses. Azure's 168.63.129.16 probe address and CGNAT count as private.
+- `REACHABLE`: public clients from 5 or more /24 networks, or a live connection from a public address now.
+  `REACHABLE via proxy`: the same, seen in X-Forwarded-For.
+- `LIKELY`: public clients from fewer than 5 /24 networks (VPN users or partners can cause this), or a public IP on an
+  adapter IIS listens on, or public addresses in X-Forwarded-For only.
+- `BEHIND PROXY?`: no public client, and 95% of requests come from up to three private addresses. Check what is in front
+  and whether it forwards internet traffic.
+- `NOT SEEN`: only private clients in at least 7 days of logs. Strong evidence, not proof.
+- `UNKNOWN`: no readable log lines, less than 7 days of logs, or sites that log off, ETW-only, central binary or a
+  non-W3C format.
+- The site logs are read newest first and the reader stops after 50 public clients or 200 MB, so busy servers stay quick.
 
 ## Machine key rotation
 
