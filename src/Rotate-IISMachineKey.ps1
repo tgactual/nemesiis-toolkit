@@ -66,7 +66,7 @@
     Dizparc version 2.1, 2026-12-11. Windows PowerShell 5.1 or later, as administrator or SYSTEM.
 #>
 
-$rotateVersion = '2.1'
+$rotateVersion = '2.2'
 # Local copy of the NinjaOne field nemesiisKeyRotation, which the rotation updates after a run
 $stateKey   = 'HKLM:\SOFTWARE\Dizparc\Nemesiis'
 # Own root, so it never meets folders other tools made under ProgramData
@@ -686,7 +686,7 @@ function Invoke-Rotation {
     $r.Backup = Join-Path $backupRoot ((Get-Date -Format 'yyyyMMdd-HHmmss') + "-$env:COMPUTERNAME-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
     Set-SecureFolder $r.Backup -New
     $manifest = [ordered]@{
-        Tool = "Rotate-IISMachineKey $rotateVersion"; Host = $env:COMPUTERNAME; Started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+        Tool = "Rotate-IISMachineKey $rotateVersion"; Host = $env:COMPUTERNAME; Started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH\:mm\:ss')
         KeyMode = $keyMode; Status = 'backing up'; Files = @(); AutoGen = @()
         Marker = [ordered]@{ RotatedAt = Get-RegValue 'SOFTWARE\Axon\IISKeyRotate' 'RotatedAt'; KeyMode = Get-RegValue 'SOFTWARE\Axon\IISKeyRotate' 'KeyMode' }
         Restored = $null
@@ -770,7 +770,7 @@ function Invoke-Rotation {
         }
         foreach ($e in $manifest.Files) { if (Test-Path -LiteralPath $e.Path) { $e.HashAfter = Get-FileSha256 $e.Path } }
         $manifest.Status   = if ($problem) { "FAILED: $problem" } else { 'DONE' }
-        $manifest.Finished = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+        $manifest.Finished = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH\:mm\:ss')
         Save-Manifest $r.Backup $manifest
     }
 
@@ -781,7 +781,7 @@ function Invoke-Rotation {
     } elseif ($partial.Count) {
         $r.Status = 'PARTIAL'; $r.Detail = "rotated, but not everything: $($partial -join '; ')"
     } else {
-        Set-RotationMarker (Get-Date -Format 'yyyy-MM-dd HH:mm') $keyMode
+        Set-RotationMarker (Get-Date -Format 'yyyy-MM-dd HH\:mm') $keyMode
         $r.Status = 'DONE'
         $r.Detail = '{0} config file(s) changed here and {1} on other servers ({2}), auto-generated keys cleared for {3} app pool(s); users must sign in again' -f $explicitFiles.Count, $peerFiles.Count, $keyMode, $r.Pools.Count
     }
@@ -868,7 +868,7 @@ function Invoke-RotationRollback {
     }
 
     if (-not $problem) { Set-RotationMarker $m.Marker.RotatedAt $m.Marker.KeyMode }
-    $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+    $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH\:mm\:ss')
     $m | Add-Member -NotePropertyName Restored -NotePropertyValue $(if ($problem) { "FAILED $now" } else { $now }) -Force
     Save-Manifest $Backup.Folder $m
 
@@ -936,7 +936,7 @@ if (-not $NemesiisLibrary) {
 
     # Keeps the NinjaOne field (and its local copy) in step with the rotation
     if ($res -and $res.Status -in 'DONE', 'FAILED', 'PARTIAL') {
-        $now   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
+        $now   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH\:mm')
         $field = if ($res.Status -eq 'DONE') { "DONE ${now}Z (rotated, key mode $($res.KeyMode)) - now change the web.config passwords and secrets at their source" }
                  else { "ROTATE - last attempt $($res.Status) ${now}Z: $($res.Detail)" }
         if ($field.Length -gt 150) { $field = $field.Substring(0, 147) + '...' }

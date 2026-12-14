@@ -123,7 +123,7 @@ $roots = @($sites | ForEach-Object { $_.application } | ForEach-Object { $_.virt
 $roots | Sort-Object -Unique | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File -Force } |
     Where-Object { $_.CreationTimeUtc -ge $first -and $_.FullName -notmatch '(?i)NinjaRMMAgent|\\Microsoft\\(Windows |Microsoft )?Defender|Windows Defender Advanced Threat Protection|\\Microsoft\\Diagnosis\\|\\Group Policy\\' } |
     Sort-Object CreationTimeUtc | Select-Object -First 300 |
-    ForEach-Object { Write-Output ("{0:yyyy-MM-dd HH:mm}Z {1,10} {2}" -f $_.CreationTimeUtc, $_.Length, $_.FullName) }
+    ForEach-Object { Write-Output ("{0:yyyy-MM-dd HH\:mm}Z {1,10} {2}" -f $_.CreationTimeUtc, $_.Length, $_.FullName) }
 Section 'Live network connections of w3wp'
 $w3 = @(Get-Process w3wp | Select-Object -ExpandProperty Id)
 Get-NetTCPConnection | Where-Object { $w3 -contains $_.OwningProcess -and $_.RemoteAddress -notmatch '^(0\.0\.0\.0|::|127\.|::1)' } |

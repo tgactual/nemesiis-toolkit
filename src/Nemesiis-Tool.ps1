@@ -222,7 +222,7 @@ function Invoke-CheckAndFix {
     Show-Result $res | Out-Host
     if ($res.Backup) { Write-Host "  Backup: $($res.Backup)" -ForegroundColor Cyan }
     # Keeps the NinjaOne field (and its local copy) in step with the rotation
-    $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
+    $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH\:mm')
     $f = if ($res.Status -eq 'DONE') { "DONE ${now}Z (rotated, key mode $($res.KeyMode)) - now change the web.config passwords and secrets at their source" }
          elseif ($res.Status -in 'FAILED', 'PARTIAL') { "ROTATE - last attempt $($res.Status) ${now}Z: $($res.Detail)" }
     if ($f) { Set-StateValue 'nemesiisKeyRotation' $(if ($f.Length -gt 150) { $f.Substring(0, 147) + '...' } else { $f }) }

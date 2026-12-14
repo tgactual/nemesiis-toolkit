@@ -36,11 +36,11 @@
       fixed481, fixed48, fixed47 (override the fixed System.Web.dll builds, e.g. 4.8.9366.0).
 #>
 $ErrorActionPreference = 'Stop'
-$version   = '1.14'
+$version   = '1.15'
 $daysBack  = if ($env:daysBack -match '^\d+$') { [int]$env:daysBack } else { 30 }
 $patchFld  = if ($env:patchStatusField) { $env:patchStatusField } else { 'iisCveStatus' }
 $since     = (Get-Date).AddDays(-$daysBack)
-$nowUtc    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+$nowUtc    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH\:mm\:ss')
 
 # Fixed builds per servicing branch. Source: Tenable; not yet confirmed against Microsoft's file list. Override via script variables.
 $fixed481 = if ($env:fixed481 -match '^\d+(\.\d+){3}$') { [version]$env:fixed481 } else { [version]'4.8.9366.0' }
@@ -238,7 +238,7 @@ function Get-BleedClients([System.IO.FileInfo[]]$Files) {
             if (-not $ix -or $t.Count -lt $ix[1] -or $t.Count -le $ix[0]) { continue }
             if ($t[$ix[0]] -match '(~|%7E)\d' -and $t[$t.Count - $ix[1]] -eq '404') {
                 $ip = $t[$t.Count - $ix[2]]
-                $tm = try { [datetime]::ParseExact("$($t[0]) $($t[1])", 'yyyy-MM-dd HH:mm:ss', $null) } catch { continue }
+                $tm = try { [datetime]::ParseExact("$($t[0]) $($t[1])", 'yyyy-MM-dd HH\:mm\:ss', $null) } catch { continue }
                 if (-not $short.ContainsKey($ip)) { $short[$ip] = New-Object System.Collections.Generic.List[datetime] }
                 $short[$ip].Add($tm)
                 if ($ix[3] -and $t.Count -ge $ix[3] -and $t[$t.Count - $ix[3]] -eq '0') { $exists[$ip] = 1 + [int]$exists[$ip] }
@@ -255,7 +255,7 @@ function Get-BleedClients([System.IO.FileInfo[]]$Files) {
             if (-not $ix -or $t.Count -lt $ix[1]) { continue }
             $ip = $t[$t.Count - $ix[2]]
             if (-not ($short.ContainsKey($ip) -and $t[$t.Count - $ix[1]] -eq '206')) { continue }
-            $tm = try { [datetime]::ParseExact("$($t[0]) $($t[1])", 'yyyy-MM-dd HH:mm:ss', $null) } catch { continue }
+            $tm = try { [datetime]::ParseExact("$($t[0]) $($t[1])", 'yyyy-MM-dd HH\:mm\:ss', $null) } catch { continue }
             foreach ($s404 in $short[$ip]) { $gap = ($tm - $s404).TotalSeconds; if ($gap -ge 0 -and $gap -le 3600) { $partial[$ip] = 1 + [int]$partial[$ip]; break } }
         }
     }
@@ -345,7 +345,7 @@ function Get-W3wpChildHistory {
         foreach ($e in @(try { Get-WinEvent -LogName $s.Log -FilterXPath $xp -ErrorAction Stop } catch { })) {
             $dt = Get-EventData $e
             New-Object PSObject -Property @{
-                Time    = $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+                Time    = $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH\:mm\:ss')
                 Name    = [IO.Path]::GetFileName("$($dt[$s.Image])")
                 Command = "$(if ($dt['CommandLine']) { $dt['CommandLine'] } else { $dt[$s.Image] })"
                 Source  = $s.Name
@@ -538,7 +538,7 @@ try {
     $aspCompile = @($aspEv | Where-Object { $_.Message -notmatch $execRx -and $_.Message -match $compRx })
     $aspRejected = @($aspEv | Where-Object { $_.Message -notmatch $execRx -and $_.Message -match $rejRx })
     $aspOther = @($aspEv | Where-Object { $_.Message -notmatch "$execRx|$compRx|$rejRx" })
-    if ($aspEv) { $d.Add("ASP.NET events mentioning exploit path: $($aspEv.Count) [page ran $($aspExec.Count), compile errors $($aspCompile.Count), rejected by validation $($aspRejected.Count), other $($aspOther.Count)], last $($aspEv[0].TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm'))Z") }
+    if ($aspEv) { $d.Add("ASP.NET events mentioning exploit path: $($aspEv.Count) [page ran $($aspExec.Count), compile errors $($aspCompile.Count), rejected by validation $($aspRejected.Count), other $($aspOther.Count)], last $($aspEv[0].TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH\:mm'))Z") }
 
     # --- HTTPERR: requests http.sys rejected before IIS (e.g. path segments over 260 characters). These never ran.
     $httpErr = @(Get-ChildItem "$env:windir\System32\LogFiles\HTTPERR" -Filter '*.log' -ErrorAction SilentlyContinue |
@@ -610,7 +610,7 @@ try {
     $ioc = New-Object System.Collections.Generic.List[string]
     $review = New-Object System.Collections.Generic.List[string]
     foreach ($c in $q7x) { $ioc.Add(".q7x handler mapping in $c") }
-    foreach ($p in $iocPaths) { if (Test-Path -ErrorAction SilentlyContinue -LiteralPath $p) { $ioc.Add("$p (created $((Get-Item -LiteralPath $p -Force).CreationTimeUtc.ToString('yyyy-MM-dd HH:mm'))Z)") } }
+    foreach ($p in $iocPaths) { if (Test-Path -ErrorAction SilentlyContinue -LiteralPath $p) { $ioc.Add("$p (created $((Get-Item -LiteralPath $p -Force).CreationTimeUtc.ToString('yyyy-MM-dd HH\:mm'))Z)") } }
     # Temp folders an app pool can write to: Windows\Temp, every profile (pools with a loaded profile), NetworkService, LocalService
     $tempDirs = @("$env:windir\Temp", "$env:windir\ServiceProfiles\NetworkService\AppData\Local\Temp", "$env:windir\ServiceProfiles\LocalService\AppData\Local\Temp") +
                 @(Get-ChildItem "$env:SystemDrive\Users" -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer } | ForEach-Object { "$($_.FullName)\AppData\Local\Temp" })
@@ -618,7 +618,7 @@ try {
     $toHash = New-Object System.Collections.Generic.List[System.IO.FileInfo]
     foreach ($td in $tempDirs) {
         foreach ($f in @(Get-ChildItem -LiteralPath $td -Force -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer -and $_.LastWriteTime -gt $attackStart })) {
-            $when = $f.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm')
+            $when = $f.LastWriteTimeUtc.ToString('yyyy-MM-dd HH\:mm')
             if ($f.Name -match $tempIocName) { $ioc.Add("$($f.FullName) (written ${when}Z)") }
             # Field Effect's p.ps1 has a name admins use too
             elseif ($f.Name -eq 'p.ps1') { $review.Add("$($f.FullName) (written ${when}Z; name used by one loader)") }
@@ -667,7 +667,7 @@ try {
         $plain = $cmd
         if ($cmd -match '-e(nc|ncodedcommand)?\s+([A-Za-z0-9+/=]{20,})') { try { $plain = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($matches[2])) } catch {} }
         if ($plain -match 'DownloadString|DownloadFile|Invoke-WebRequest|iwr |Start-BitsTransfer' -and ($plain -match ($iocIPs -join '|' -replace '\.', '\.') -or $plain -match 'https?://\d{1,3}(\.\d{1,3}){3}')) {
-            $ioc.Add("download cradle $($_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm'))Z: $($plain.Substring(0, [math]::Min(200, $plain.Length)))") } }
+            $ioc.Add("download cradle $($_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH\:mm'))Z: $($plain.Substring(0, [math]::Min(200, $plain.Length)))") } }
     # --- Internet reachability: only an outside test proves it, so this weighs the evidence on the host (counts, never client IPs)
     $internet = ''
     if ($w3) {
@@ -683,13 +683,13 @@ try {
         $nicBound = @($nicPub | Where-Object { $bindIps -contains $_ -or $bindIps -contains '*' -or $bindIps -contains '' })
         $livePub = @($conns | Where-Object { $_.State -match '^(Established|ESTABLISHED|5)$' -and $ports -contains "$($_.LocalPort)" -and (Test-PublicIp "$($_.RemoteAddress)") })
         $livePub24 = @{}; foreach ($c in $livePub) { $livePub24[(Get-Net24 "$($c.RemoteAddress)")] = 1 }
-        $span = if ($src.Oldest) { try { [int]((Get-Date).ToUniversalTime() - [datetime]::ParseExact($src.Oldest, 'yyyy-MM-dd HH:mm:ss', $null)).TotalDays } catch { 0 } } else { 0 }
+        $span = if ($src.Oldest) { try { [int]((Get-Date).ToUniversalTime() - [datetime]::ParseExact($src.Oldest, 'yyyy-MM-dd HH\:mm\:ss', $null)).TotalDays } catch { 0 } } else { 0 }
         $topPriv = @($src.Private.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3)
         $topShare = if ($src.Lines) { (($topPriv | Measure-Object Value -Sum).Sum) / $src.Lines } else { 0 }
         $proxyCol = @($src.Xff.Keys).Count -gt 0
         # Attacks that keep arriving through an internal address for hours are internet traffic passed on by a proxy or NAT
         $intHits = @($hits | Where-Object { -not (Test-PublicIp $_.IP) })
-        $intSpan = if ($intHits.Count -gt 1) { try { ([datetime]::ParseExact($intHits[-1].Time, 'yyyy-MM-dd HH:mm:ss', $null) - [datetime]::ParseExact($intHits[0].Time, 'yyyy-MM-dd HH:mm:ss', $null)).TotalHours } catch { 0 } } else { 0 }
+        $intSpan = if ($intHits.Count -gt 1) { try { ([datetime]::ParseExact($intHits[-1].Time, 'yyyy-MM-dd HH\:mm\:ss', $null) - [datetime]::ParseExact($intHits[0].Time, 'yyyy-MM-dd HH\:mm\:ss', $null)).TotalHours } catch { 0 } } else { 0 }
         $intTop = (($intHits | Group-Object IP | Sort-Object Count -Descending | Select-Object -First 3 | ForEach-Object { $_.Name }) -join ', ')
         $internet =
             if ($pub.Count -ge 5 -or $livePub24.Count) { "REACHABLE - internet clients from $($pub.Count) networks in the logs$(if ($livePub.Count) { ", $($livePub.Count) connected now" })$(if ($src.Last) { ", last $($src.Last) UTC" })" }
@@ -714,8 +714,8 @@ try {
     $newPages = New-Object System.Collections.Generic.List[string]
     foreach ($r in $roots) {
         foreach ($p in @(Get-ChildItem -LiteralPath $r -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })) {
-            if ($p.Name -match $webRootIocName) { $ioc.Add("web root file $($p.FullName) (created $($p.CreationTimeUtc.ToString('yyyy-MM-dd HH:mm'))Z)") }
-            elseif ($p.Extension -match '^\.(aspx|ashx|asmx|asp|cshtml|svc)$' -and $p.CreationTime -gt $attackStart) { $newPages.Add("$($p.FullName) ($($p.CreationTimeUtc.ToString('yyyy-MM-dd HH:mm'))Z)") }
+            if ($p.Name -match $webRootIocName) { $ioc.Add("web root file $($p.FullName) (created $($p.CreationTimeUtc.ToString('yyyy-MM-dd HH\:mm'))Z)") }
+            elseif ($p.Extension -match '^\.(aspx|ashx|asmx|asp|cshtml|svc)$' -and $p.CreationTime -gt $attackStart) { $newPages.Add("$($p.FullName) ($($p.CreationTimeUtc.ToString('yyyy-MM-dd HH\:mm'))Z)") }
         }
     }
     if ($newPages.Count) { $review.Add("pages created in web roots since $($attackStart.ToString('yyyy-MM-dd')): $($newPages.Count) - " + (($newPages | Select-Object -First 10) -join '; ')) }
@@ -728,10 +728,10 @@ try {
         $x = try { [IO.File]::ReadAllText($t.FullName) } catch { '' }
         $cmdLine = if ($x -match '<Command>([^<]+)</Command>') { $matches[1] + $(if ($x -match '<Arguments>([^<]+)</Arguments>') { ' ' + $matches[1] } else { '' }) } else { '' }
         # The command goes with the name: WinUpdate and friends are generic enough to need a human look
-        if ($isIoc) { $ioc.Add("scheduled task $($t.FullName.Substring($taskDir.Length)) (written $($t.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm'))Z): $($cmdLine.Substring(0, [math]::Min(150, $cmdLine.Length)))"); continue }
+        if ($isIoc) { $ioc.Add("scheduled task $($t.FullName.Substring($taskDir.Length)) (written $($t.LastWriteTimeUtc.ToString('yyyy-MM-dd HH\:mm'))Z): $($cmdLine.Substring(0, [math]::Min(150, $cmdLine.Length)))"); continue }
         if ($cmdLine) {
             if ($cmdLine -match '(?i)\\Temp\\|\\AppData\\|pythonw?\.exe|mshta|wscript|cscript|\.(cmd|bat|vbs|ps1)\b|-e(nc|ncodedcommand)?\s+[A-Za-z0-9+/=]{20}|DownloadString') {
-                $review.Add("task written $($t.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm'))Z $($t.FullName.Substring($taskDir.Length)): $($cmdLine.Substring(0, [math]::Min(150, $cmdLine.Length)))") }
+                $review.Add("task written $($t.LastWriteTimeUtc.ToString('yyyy-MM-dd HH\:mm'))Z $($t.FullName.Substring($taskDir.Length)): $($cmdLine.Substring(0, [math]::Min(150, $cmdLine.Length)))") }
         }
     }
 
@@ -742,8 +742,8 @@ try {
                      ForEach-Object { "$($_.FullName)\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup" })
     foreach ($sd in $startupDirs) {
         foreach ($sf in @(Get-ChildItem -LiteralPath $sd -Force -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })) {
-            if ($sf.Name -match $startupIoc) { $ioc.Add("startup file $($sf.FullName) (written $($sf.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm'))Z)") }
-            elseif ($sf.LastWriteTime -gt $attackStart -and $sf.Name -ne 'desktop.ini') { $review.Add("startup file $($sf.FullName) (written $($sf.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm'))Z)") }
+            if ($sf.Name -match $startupIoc) { $ioc.Add("startup file $($sf.FullName) (written $($sf.LastWriteTimeUtc.ToString('yyyy-MM-dd HH\:mm'))Z)") }
+            elseif ($sf.LastWriteTime -gt $attackStart -and $sf.Name -ne 'desktop.ini') { $review.Add("startup file $($sf.FullName) (written $($sf.LastWriteTimeUtc.ToString('yyyy-MM-dd HH\:mm'))Z)") }
         }
     }
 
@@ -774,7 +774,7 @@ try {
         $name = "$($dt['Threat Name'])"; $path = "$($dt['Path'])"
         if (-not $name -or $mpSeen.ContainsKey("$name|$path")) { continue }
         $mpSeen["$name|$path"] = 1
-        $line = "Defender $name at $($e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm'))Z: $($path.Substring(0, [math]::Min(150, $path.Length)))"
+        $line = "Defender $name at $($e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH\:mm'))Z: $($path.Substring(0, [math]::Min(150, $path.Length)))"
         if ($name -match $defenderIoc -or $path -match '(?i)inetpub|Temporary ASP\.NET|\\Windows\\Temp\\|w3wp') { $ioc.Add($line) } else { $review.Add($line) }
     }
 
@@ -807,7 +807,7 @@ try {
     $reviewedIds = @{}
     foreach ($sb in ($sbParts | Where-Object { -not $ownIds.ContainsKey($_.Id) })) {
         $first = (($sb.Text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' ') -replace '\s+', ' '
-        $line = "PowerShell 4104 $($sb.Time.ToUniversalTime().ToString('yyyy-MM-dd HH:mm'))Z$(if ($sb.Path) { " $($sb.Path)" }): $($first.Substring(0, [math]::Min(200, $first.Length)))"
+        $line = "PowerShell 4104 $($sb.Time.ToUniversalTime().ToString('yyyy-MM-dd HH\:mm'))Z$(if ($sb.Path) { " $($sb.Path)" }): $($first.Substring(0, [math]::Min(200, $first.Length)))"
         $hasIoc = $sb.Text -match $ipRx -or $sb.Text -match $iocDomains -or $sb.Text -match 'EdgeComponentStaging|Invoke-ConPtyShell|\[char\]47'
         # Large blocks are logged in parts: one review line per script block is enough
         if ($toolIds.ContainsKey($sb.Id)) { if ($hasIoc -and -not $reviewedIds[$sb.Id]) { $reviewedIds[$sb.Id] = 1; $review.Add("security script with an IOC list (not counted): $line") } }
@@ -819,9 +819,9 @@ try {
     # A compiler started by w3wp within 15 s of an exploit request means the attempt reached compilation (not that it ran).
     $allChildren = @(Get-W3wpChildHistory | Where-Object { $_.Name -notmatch $benignChildren } | Sort-Object Time)
     $children = @($allChildren | Where-Object { $_.Name -notmatch $compilers })
-    $hitTimes = @($hits | ForEach-Object { try { [datetime]::ParseExact($_.Time, 'yyyy-MM-dd HH:mm:ss', $null) } catch { } })
+    $hitTimes = @($hits | ForEach-Object { try { [datetime]::ParseExact($_.Time, 'yyyy-MM-dd HH\:mm\:ss', $null) } catch { } })
     $compileAtHit = @($allChildren | Where-Object { $_.Name -match $compilers } | Where-Object {
-        $ct = [datetime]::ParseExact($_.Time, 'yyyy-MM-dd HH:mm:ss', $null)
+        $ct = [datetime]::ParseExact($_.Time, 'yyyy-MM-dd HH\:mm\:ss', $null)
         @($hitTimes | Where-Object { [math]::Abs(($ct - $_).TotalSeconds) -le 15 }).Count -gt 0 })
     $d.Add("Process history: $($procAudit -join ', ') | w3wp children in window: $($children.Count) | compiler runs at exploit times: $($compileAtHit.Count)")
     foreach ($c in ($children | Where-Object { $_.Name -match $shellNames } | Select-Object -Last 10)) {
@@ -831,7 +831,7 @@ try {
     $otherChildren = @($children | Where-Object { $_.Name -notmatch $shellNames })
     if ($otherChildren) { $review.Add("other processes started by w3wp: " + (($otherChildren | Group-Object Name | Sort-Object Count -Descending | Select-Object -First 8 | ForEach-Object { "$($_.Name)($($_.Count))" }) -join ' ')) }
 
-    if ($aspExec) { $ioc.Add("ASP.NET logged a WinSxS page running ('leading ..' exception or static constructor): $($aspExec.Count) event(s), last $($aspExec[0].TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm'))Z") }
+    if ($aspExec) { $ioc.Add("ASP.NET logged a WinSxS page running ('leading ..' exception or static constructor): $($aspExec.Count) event(s), last $($aspExec[0].TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH\:mm'))Z") }
     if ($ioc) { $d.Add('HOST IOC:'); $ioc | ForEach-Object { $d.Add("  $_") } }
     if ($review.Count) { $d.Add('REVIEW (leads, not proof):'); $review | ForEach-Object { $d.Add("  $_") } }
 
@@ -842,7 +842,7 @@ try {
     # come from the internet through a proxy or NAT that hides the real source. Said in the status so nobody acts unchecked.
     $intNote = ''
     if ($hits -and -not @($hits | Where-Object { Test-PublicIp $_.IP }).Count) {
-        $burst = try { ([datetime]::ParseExact($hits[-1].Time, 'yyyy-MM-dd HH:mm:ss', $null) - [datetime]::ParseExact($hits[0].Time, 'yyyy-MM-dd HH:mm:ss', $null)).TotalHours -lt 6 } catch { $true }
+        $burst = try { ([datetime]::ParseExact($hits[-1].Time, 'yyyy-MM-dd HH\:mm\:ss', $null) - [datetime]::ParseExact($hits[0].Time, 'yyyy-MM-dd HH\:mm\:ss', $null)).TotalHours -lt 6 } catch { $true }
         $intNote = if ($burst) { ' - ONLY INTERNAL SOURCE, SHORT BURST: own scanner? possible false positive' } else { ' - VIA INTERNAL ADDRESS: a proxy or NAT hides the real attacker' }
     }
     $okSrc = $intNote; $hitSrc = $intNote
@@ -870,7 +870,8 @@ try {
     # --- Machine key advice for Rotate-IISMachineKey.ps1, which only acts on ROTATE. Its marker is local time.
     $rotatedUtc = ''
     $rk = Get-ItemProperty 'HKLM:\SOFTWARE\Axon\IISKeyRotate' -ErrorAction SilentlyContinue
-    if ($rk.RotatedAt) { try { $rotatedUtc = ([datetime]::ParseExact($rk.RotatedAt, 'yyyy-MM-dd HH:mm', $null)).ToUniversalTime().ToString('yyyy-MM-dd HH:mm') } catch { } }
+    # Rotations before the separator fix wrote the server's own time separator, a dot in some locales
+    if ($rk.RotatedAt) { try { $rotatedUtc = ([datetime]::ParseExact(($rk.RotatedAt -replace '^(\S+ \d\d)\.(\d\d)$', '$1:$2'), 'yyyy-MM-dd HH\:mm', $null)).ToUniversalTime().ToString('yyyy-MM-dd HH\:mm') } catch { } }
     $cfgSecrets = "$pwConn password(s) + $($otherSecret.Count) other secret(s) in web.config"
     $secrets = "$(if ($explicitKey.Count) { "key written in $($explicitKey.Count) config file(s)" } else { 'auto-generated keys' }), $cfgSecrets"
     $keyAdvice =
